@@ -663,7 +663,11 @@ goals conceded from 0.10 to 0.04 per game.
     goals a minute in them against 0.11 otherwise. ALWAYS (re)start the
     server with `bash ai/bin/restart_server.sh` (a fresh login through
     `ssh localhost`, refuses while the table is in use). `/api/robot`
-    carries `realtime` and `master_realtime` and the Robot tab shows a
+    carries `realtime`, `master_realtime` and `master_usb_lost` (2026-11-22:
+    the serial devices a running master holds although they were unplugged;
+    it opens them only at start, so it times out on every command after a
+    USB drop. The next button that needs a master shuts such a master down
+    and starts a fresh one, `_replace_dead_master_locked`) and the Robot tab shows a
     timing warning when either is false; a controller started without the
     permission keeps normal priority until it is shut down and started
     again. `lag_ms` in ticks.csv DRIFTED upward 0.4-0.55 ms a minute in

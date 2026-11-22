@@ -150,7 +150,7 @@ class RobotSession:
     MASTER_START_TIMEOUT_S = 25.0
 
     def __init__(self, root: Path = ROOT, client_factory=None, master_running=master_listening,
-                 master_launcher=_launch_master, realtime=realtime_available):
+                 master_launcher=_launch_master, realtime=realtime_available, lost_devices=None):
         self.root = Path(root)
         # Asked once: the limit cannot change while this process lives.
         self._realtime_check, self._realtime = realtime, None
@@ -160,6 +160,9 @@ class RobotSession:
         self._client_factory = client_factory
         self._master_running = master_running
         self._master_launcher = master_launcher
+        if lost_devices is None:
+            from airhockey.hardware import master_lost_devices as lost_devices   # noqa: PLC0415
+        self._lost_devices = lost_devices
         self._master_lock = threading.Lock()
         self._master_proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -207,6 +210,7 @@ class RobotSession:
         on USB, or the drives' supply is off.
         """
         with self._master_lock:
+            self._replace_dead_master_locked()
             if self._master_running():
                 return False
             proc = self._master_launcher(self.root)
@@ -247,26 +251,50 @@ class RobotSession:
             if pid is None:
                 raise RuntimeError("The motor controller was not started from this page; "
                                    "stop it where it was started.")
-            for _ in range(2):          # the second SIGINT is the master's own forced exit
-                try:
-                    os.kill(pid, signal.SIGINT)
-                except ProcessLookupError:
-                    break
-                deadline = time.time() + 6.0
-                while time.time() < deadline and _alive(pid, "cdpr_master"):
-                    if self._master_proc is not None:
-                        self._master_proc.poll()
-                    time.sleep(0.1)
-                if not _alive(pid, "cdpr_master"):
-                    break
-            self._master_proc = None
-            log = self.root / "logs" / "cdpr_master.log"
+            self._shutdown_master_locked(pid)
+
+    def _shutdown_master_locked(self, pid: int) -> None:
+        """SIGINT the master and wait; a second SIGINT is its forced exit.
+        Caller holds _master_lock."""
+        for _ in range(2):
             try:
-                self.master_state_path.unlink(missing_ok=True)
-                if log.is_file():
-                    shutil.copy(log, log.with_name(f"cdpr_master-{time.strftime('%Y%m%d-%H%M%S')}.log"))
-            except OSError:
-                pass
+                os.kill(pid, signal.SIGINT)
+            except ProcessLookupError:
+                break
+            deadline = time.time() + 6.0
+            while time.time() < deadline and _alive(pid, "cdpr_master"):
+                if self._master_proc is not None:
+                    self._master_proc.poll()
+                time.sleep(0.1)
+            if not _alive(pid, "cdpr_master"):
+                break
+        self._master_proc = None
+        log = self.root / "logs" / "cdpr_master.log"
+        try:
+            self.master_state_path.unlink(missing_ok=True)
+            if log.is_file():
+                shutil.copy(log, log.with_name(f"cdpr_master-{time.strftime('%Y%m%d-%H%M%S')}.log"))
+        except OSError:
+            pass
+
+    def _replace_dead_master_locked(self) -> None:
+        """A master whose Teensy or motor hub was unplugged (or whose USB hub
+        reset) holds dead handles and times out on every command; it opens
+        its devices only at start, so it can never recover. Shut it down so
+        the caller starts a fresh one: nothing is lost, and nobody should
+        have to press a button for it. One this page did not start is not
+        ours to stop. Caller holds _master_lock."""
+        if not self._master_running():
+            return
+        lost = self._lost_devices()
+        if not lost:
+            return
+        pid = self._master_pid()
+        if pid is None:
+            from airhockey.hardware import usb_lost_text   # noqa: PLC0415
+            raise RuntimeError("The motor controller was not started from this page and has lost "
+                               "its USB devices; stop it where it was started.\n" + usb_lost_text(lost))
+        self._shutdown_master_locked(pid)
 
     # ── slack take-up ────────────────────────────────────────────────────
 
@@ -360,6 +388,8 @@ class RobotSession:
             raise ValueError(f"Unknown difficulty {difficulty!r}; one of {', '.join(modes)}")
         with self._lock:
             self._refuse_if_busy("start the AI")
+            with self._master_lock:
+                self._replace_dead_master_locked()
             running = self._master_running()
             if running:
                 # A master someone else started keeps its own --tension; tell
@@ -462,10 +492,9 @@ class RobotSession:
             hardware_ui = self.hardware_ui
         if self._realtime is None:
             self._realtime = bool(self._realtime_check())
-        from airhockey.hardware import master_lost_devices   # noqa: PLC0415
         master = self._master_running()
         return dict(master=master, master_owned=self._master_pid() is not None,
-                    master_usb_lost=master_lost_devices() if master else [],
+                    master_usb_lost=self._lost_devices() if master else [],
                     realtime=self._realtime, master_realtime=self._master_realtime(),
                     hardware_ui=hardware_ui, takeup=takeup, ai=ai,
                     log=self._log_tail() if ai["state"] != "idle" else [],

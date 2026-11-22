@@ -65,7 +65,7 @@ class FakeMaster:
 
 def session(tmp_path, log, master=True, takeup=None, fake_master=None):
     fake_master = fake_master or FakeMaster(log)
-    s = RobotSession(root=tmp_path, client_factory=lambda: FakeClient(log, takeup),
+    s = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient(log, takeup),
                      master_running=lambda: master or fake_master.listening,
                      master_launcher=fake_master.launch)
     return s
@@ -146,12 +146,12 @@ def test_only_a_controller_started_here_is_shut_down_from_here(tmp_path):
         return proc
     (tmp_path / "logs").mkdir(exist_ok=True)
     (tmp_path / "logs" / "cdpr_master.log").write_text("Listening on localhost:8421\n")
-    s = RobotSession(root=tmp_path, client_factory=lambda: FakeClient(log),
+    s = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient(log),
                      master_running=lambda: bool(listening) and listening[0].poll() is None,
                      master_launcher=launch)
     assert s.ensure_master() is True and s.status()["master_owned"] is True
     # A restarted web server still knows it is its own.
-    assert RobotSession(root=tmp_path, master_running=lambda: True).status()["master_owned"] is True
+    assert RobotSession(root=tmp_path, lost_devices=lambda: [], master_running=lambda: True).status()["master_owned"] is True
     time.sleep(0.3)             # let the child install its handler
     s.stop_master()
     assert listening[0].poll() == 0 and s.status()["master"] is False and s.status()["master_owned"] is False
@@ -209,7 +209,7 @@ def test_ai_runs_the_launcher_and_stops_it_with_sigint(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="the AI is running"):
         s.start_takeup()
     # A restarted web server finds the same session from the state file.
-    adopted = RobotSession(root=tmp_path, master_running=lambda: False)
+    adopted = RobotSession(root=tmp_path, lost_devices=lambda: [], master_running=lambda: False)
     adopted._marker = "ENABLING"
     assert adopted.status()["ai"]["state"] == "running" and adopted.status()["ai"]["difficulty"] == "easy"
     adopted.stop_ai()
@@ -286,7 +286,7 @@ def test_the_real_launchers_refuse_inside_a_test_run(tmp_path):
     """The interlock itself: neither cdpr_master nor play.sh starts from pytest."""
     with pytest.raises(RuntimeError, match="refusing to start cdpr_master"):
         robot_session._refuse_in_tests("start cdpr_master")
-    s = RobotSession(root=tmp_path, client_factory=lambda: FakeClient([]), master_running=lambda: False)
+    s = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient([]), master_running=lambda: False)
     with pytest.raises(RuntimeError, match="refusing to run play.sh"):
         s.start_ai("max", 1.5)
     assert s.status()["ai"]["state"] == "idle"
@@ -301,18 +301,18 @@ def test_status_says_whether_the_control_loop_can_have_realtime_priority(tmp_pat
         asked.append(1)
         return False
 
-    session = RobotSession(root=tmp_path, client_factory=lambda: FakeClient([]),
+    session = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient([]),
                            master_running=lambda: False, realtime=check)
     assert session.status()["realtime"] is False
     assert session.status()["master_realtime"] is None        # no controller of ours to ask about
     assert len(asked) == 1
-    allowed = RobotSession(root=tmp_path, client_factory=lambda: FakeClient([]),
+    allowed = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient([]),
                            master_running=lambda: False, realtime=lambda: True)
     assert allowed.status()["realtime"] is True
 
 
 def test_a_controller_started_without_the_permission_is_reported(tmp_path, monkeypatch):
-    session = RobotSession(root=tmp_path, client_factory=lambda: FakeClient([]),
+    session = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient([]),
                            master_running=lambda: True, realtime=lambda: True)
     monkeypatch.setattr(session, "_master_pid", lambda: 4242)
     monkeypatch.setattr(robot_session.os, "sched_getscheduler", lambda pid: robot_session.os.SCHED_OTHER)
@@ -320,3 +320,47 @@ def test_a_controller_started_without_the_permission_is_reported(tmp_path, monke
     monkeypatch.setattr(robot_session.os, "sched_getscheduler", lambda pid: robot_session.os.SCHED_FIFO)
     assert session.status()["master_realtime"] is True
 
+
+
+def test_a_master_that_lost_its_usb_devices_is_replaced_by_the_next_button(tmp_path):
+    """Unplugged Teensy / motor hub: the old master holds dead handles for
+    ever, so the next button shuts it down and starts a fresh one."""
+    import subprocess
+    import sys
+    child = ("import signal, sys, time\n"
+             "signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n"
+             "time.sleep(30)  # cdpr_master\n")
+    procs = []
+
+    def launch(root):
+        proc = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+        procs.append(proc)
+        return proc
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "cdpr_master.log").write_text("Listening on localhost:8421\n")
+    lost = []
+    s = RobotSession(root=tmp_path, lost_devices=lambda: list(lost), client_factory=lambda: FakeClient([]),
+                     master_running=lambda: bool(procs) and procs[-1].poll() is None,
+                     master_launcher=launch)
+    try:
+        assert s.ensure_master() is True
+        assert s.ensure_master() is False and len(procs) == 1     # healthy: kept
+        time.sleep(0.3)
+        lost.append("/dev/ttyACM0")
+        assert s.status()["master_usb_lost"] == ["/dev/ttyACM0"]
+        lost.clear()                    # the fresh one opens the replugged devices
+        lost_once = ["/dev/ttyACM0"]
+        s._lost_devices = lambda: lost_once if procs[-1] is procs[0] else []
+        assert s.ensure_master() is True
+        assert procs[0].poll() == 0 and len(procs) == 2 and procs[1].poll() is None
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+
+
+def test_a_dead_master_this_page_did_not_start_is_reported_not_stopped(tmp_path):
+    s = RobotSession(root=tmp_path, lost_devices=lambda: ["/dev/ttyXRUSB0"],
+                     master_running=lambda: True, master_launcher=lambda root: None)
+    with pytest.raises(RuntimeError, match="motor hub"):
+        s.ensure_master()

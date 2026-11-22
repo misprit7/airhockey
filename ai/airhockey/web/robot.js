@@ -151,8 +151,8 @@
             timing = "The motor controller has lost its USB connection to " +
                 lost.map(d => d.includes("ACM") ? "the Teensy" : d.includes("XRUSB") ? "the motor hub" : d)
                     .join(" and ") +
-                " (unplugged, or the USB hub reset), so nothing can start. Check the USB cables and hub, " +
-                "then press \"Shut down motor controller\"; it starts again by itself with the next button. " +
+                " (unplugged, or the USB hub reset). Check that they are plugged in; the next button you press " +
+                "replaces the motor controller with a fresh one by itself. " +
                 "If the motors are still holding, switch off motor power first.";
         } else if (status.realtime === false) {
             timing = "Timing warning: the robot's control loop cannot get priority over other programs on " +
