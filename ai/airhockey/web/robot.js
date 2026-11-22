@@ -146,7 +146,15 @@
         // check reports nothing and shows nothing.
         const warn = $("timing-warning");
         let timing = "";
-        if (status.realtime === false) {
+        const lost = status.master_usb_lost || [];
+        if (status.master && lost.length) {
+            timing = "The motor controller has lost its USB connection to " +
+                lost.map(d => d.includes("ACM") ? "the Teensy" : d.includes("XRUSB") ? "the motor hub" : d)
+                    .join(" and ") +
+                " (unplugged, or the USB hub reset), so nothing can start. Check the USB cables and hub, " +
+                "then press \"Shut down motor controller\"; it starts again by itself with the next button. " +
+                "If the motors are still holding, switch off motor power first.";
+        } else if (status.realtime === false) {
             timing = "Timing warning: the robot's control loop cannot get priority over other programs on " +
                 "this PC, so it reacts late whenever they are busy. To fix it, run " +
                 "\"bash ai/bin/restart_server.sh\" in a terminal with the table idle, then reload this page.";

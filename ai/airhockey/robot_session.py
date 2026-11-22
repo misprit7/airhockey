@@ -462,7 +462,10 @@ class RobotSession:
             hardware_ui = self.hardware_ui
         if self._realtime is None:
             self._realtime = bool(self._realtime_check())
-        return dict(master=self._master_running(), master_owned=self._master_pid() is not None,
+        from airhockey.hardware import master_lost_devices   # noqa: PLC0415
+        master = self._master_running()
+        return dict(master=master, master_owned=self._master_pid() is not None,
+                    master_usb_lost=master_lost_devices() if master else [],
                     realtime=self._realtime, master_realtime=self._master_realtime(),
                     hardware_ui=hardware_ui, takeup=takeup, ai=ai,
                     log=self._log_tail() if ai["state"] != "idle" else [],

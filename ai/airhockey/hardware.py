@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import json
+import os
 import socket
 import time
 import sys
@@ -23,6 +24,40 @@ import cdpr_geometry as _geom  # noqa: E402
 # Teensy is configured to drive the steppers, not of the machine, and here
 # is where the counts are parsed.
 TEENSY_COUNTS_PER_REV = 800
+
+
+def master_lost_devices(proc: Path = Path("/proc")) -> list[str]:
+    """The serial devices a running cdpr_master still holds open although
+    they are gone (unplugged, or the USB hub reset): its handle then points at
+    a deleted /dev node. The master opens the Teensy and the motor hub once at
+    start and cannot reopen them, so it times out on every command after that
+    (2026-11-22: both dropped together mid-session, and the timeout's message
+    blamed a second client)."""
+    lost = set()
+    for comm in proc.glob("[0-9]*/comm"):
+        try:
+            if comm.read_text().strip() != "cdpr_master":
+                continue
+            for fd in (comm.parent / "fd").iterdir():
+                target = os.readlink(fd)
+                if target.startswith("/dev/tty") and target.endswith(" (deleted)"):
+                    lost.add(target[:-len(" (deleted)")])
+        except OSError:
+            continue
+    return sorted(lost)
+
+
+def usb_lost_text(lost: list[str]) -> str:
+    """What to tell a person about master_lost_devices()."""
+    names = [f"the Teensy ({d})" if "ACM" in d else f"the motor hub ({d})" if "XRUSB" in d else d
+             for d in lost]
+    return ("  The motor controller (cdpr_master) has lost its USB connection to "
+            + " and ".join(names) + ":\n"
+            "  unplugged, or the USB hub reset. It cannot reconnect by itself. Check the USB\n"
+            "  cables and hub, then shut the motor controller down (web UI: Robot tab,\n"
+            "  \"Shut down motor controller\"; terminal: Ctrl-C it) and start again.\n"
+            "  The drives could not be told to disable over a lost link: if the motors still\n"
+            "  hold, switch off motor power first.")
 
 
 def counts_to_cable_mm(counts: float) -> float:
@@ -100,9 +135,13 @@ class CDPRClient:
         except socket.timeout:
             self._sock.close()
             self._sock = None
+            head = (f"cdpr_master did not answer {cmd.split()[0]} within "
+                    f"{timeout or self.RESPONSE_TIMEOUT_S:g}s; connection dropped.\n")
+            lost = master_lost_devices()
+            if lost:
+                raise ConnectionError(head + usb_lost_text(lost)) from None
             raise ConnectionError(
-                f"cdpr_master did not answer {cmd.split()[0]} within "
-                f"{timeout or self.RESPONSE_TIMEOUT_S:g}s; connection dropped.\n"
+                head +
                 f"  Most likely: something ELSE already holds the master — it "
                 f"serves one client at a time,\n"
                 f"  and the web UI in Hardware mode is the usual culprit. "
