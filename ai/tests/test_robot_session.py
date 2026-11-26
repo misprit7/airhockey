@@ -238,7 +238,26 @@ def test_ai_on_a_running_master_sets_its_pretension_and_keeps_it(tmp_path, monke
 
 def test_modes_come_from_the_registry():
     modes = robot_session.difficulty_modes()
-    assert [m["mode"] for m in modes][0] == "max" and all(5 < m["accel"] <= m["trained_accel"] for m in modes)
+    levels = [m for m in modes if m["kind"] == "level"]
+    versions = [m for m in modes if m["kind"] == "version"]
+    assert levels[0]["mode"] == "max" and all(5 < m["accel"] <= m["trained_accel"] for m in modes)
+    assert 0 < len(versions) <= robot_session.RECENT_VERSION_LIMIT
+    assert "v4.5.2" in [m["mode"] for m in versions]
+    assert "v0.1.0" not in [m["mode"] for m in versions]
+    assert versions[0]["mode"] == sorted([m["mode"] for m in versions], key=robot_session.models.parse, reverse=True)[0]
+
+
+def test_ai_can_start_by_registered_version_number(tmp_path, monkeypatch):
+    log = []
+    s = session(tmp_path, log, master=False)
+    seen = []
+    monkeypatch.setattr(s, "_command", lambda d, t, running: seen.append(
+        RobotSession._command(s, d, t, running)) or [sys.executable, "-c", "pass"])
+    s.start_ai("v4.5.2", 1.5)
+    assert seen == [["bash", "ai/bin/play.sh", "--policy", "neural:v4.5.2", "--accel", "100000",
+                     "--tension", "1.5", "--park", "home"]]
+    assert wait_for(lambda: s.status()["ai"]["state"] == "exited")
+    assert s.status()["ai"]["model"] == "v4.5.2" and s.status()["ai"]["difficulty"] == "v4.5.2"
 
 
 def test_master_probe_reads_the_socket_table_without_connecting():

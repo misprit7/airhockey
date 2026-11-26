@@ -71,16 +71,27 @@ def master_listening(port: int = MASTER_PORT) -> bool:
     return False
 
 
-def difficulty_modes() -> list[dict]:
-    """The modes of ai/models.json, in file order, for the UI's selector."""
+RECENT_VERSION_LIMIT = 20
+
+
+def difficulty_modes(recent_versions: int = RECENT_VERSION_LIMIT) -> list[dict]:
+    """Difficulty levels plus recent registered model versions for the UI selector."""
     data = models.registry()
     out = []
     for mode in data["difficulty"]:
         version, accel = models.difficulty(mode, data)
         trained = float(data["models"][version]["accel"])
-        out.append(dict(mode=mode, model=version, accel=accel, trained_accel=trained,
+        out.append(dict(mode=mode, kind="level", model=version, accel=accel, trained_accel=trained,
                         latest=version == data["latest"],
                         note=data["difficulty"][mode].get("note")))
+    versions = sorted(data["models"], key=models.parse, reverse=True)
+    for version in versions[:max(0, int(recent_versions))]:
+        entry = data["models"][version]
+        trained = float(entry["accel"])
+        out.append(dict(mode=version, kind="version", model=version, accel=trained, trained_accel=trained,
+                        latest=version == data["latest"],
+                        date=entry.get("date"),
+                        note=entry.get("summary")))
     return out
 
 
@@ -356,7 +367,13 @@ class RobotSession:
             return {}
 
     def _command(self, difficulty: str, tension_mm: float, master_running: bool) -> list[str]:
-        cmd = ["bash", "ai/bin/play.sh", "--difficulty", difficulty, "--tension", f"{tension_mm:g}"]
+        data = models.registry()
+        if difficulty in data["difficulty"]:
+            cmd = ["bash", "ai/bin/play.sh", "--difficulty", difficulty, "--tension", f"{tension_mm:g}"]
+        else:
+            accel = float(data["models"][difficulty]["accel"])
+            cmd = ["bash", "ai/bin/play.sh", "--policy", f"neural:{difficulty}",
+                   "--accel", str(round(accel * 1000)), "--tension", f"{tension_mm:g}"]
         if master_running:
             cmd.append("--use-running-master")
         # Stop AI: brake, then return slowly to the centre of the robot's

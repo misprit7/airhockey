@@ -36,12 +36,23 @@
         try { saved = localStorage.getItem("airhockey.aiLevel"); } catch (_) { /* private mode */ }
         const current = level.value || saved || "max";
         level.innerHTML = "";
-        for (const m of modes) {
-            const o = document.createElement("option");
-            o.value = m.mode;
-            o.textContent = `${m.mode} — ${m.model}, up to ${m.accel} m/s²`;
-            level.appendChild(o);
-        }
+        const levels = modes.filter((m) => m.kind !== "version");
+        const versions = modes.filter((m) => m.kind === "version");
+        const addGroup = (label, items, format) => {
+            if (!items.length) return;
+            const group = document.createElement("optgroup");
+            group.label = label;
+            for (const m of items) {
+                const o = document.createElement("option");
+                o.value = m.mode;
+                o.textContent = format(m);
+                group.appendChild(o);
+            }
+            level.appendChild(group);
+        };
+        addGroup("Difficulty levels", levels, (m) => `${m.mode} — ${m.model}, up to ${m.accel} m/s²`);
+        addGroup("By version (recent)", versions,
+            (m) => `${m.model}${m.date ? ` (${m.date})` : ""} — up to ${m.accel} m/s²`);
         level.value = current;
         if (level.value !== current && modes.length) level.value = modes[0].mode;
         showLevelNote();
@@ -52,9 +63,12 @@
         if (!m) { $("ai-mode-note").textContent = ""; return; }
         const clipped = m.accel < m.trained_accel
             ? ` Model ${m.model} trained at ${m.trained_accel} m/s² and is limited to ${m.accel} here.` : "";
+        const suffix = m.kind === "version"
+            ? " Registered in ai/models.json."
+            : " Levels are defined in ai/models.json.";
         // A level may carry its own description in ai/models.json ("note").
         $("ai-mode-note").textContent =
-            `${m.note || LEVEL_NOTES[m.mode] || ""}${clipped} Levels are defined in ai/models.json.`;
+            `${m.note || LEVEL_NOTES[m.mode] || ""}${clipped}${suffix}`.trim();
     }
     level.addEventListener("change", () => {
         try { localStorage.setItem("airhockey.aiLevel", level.value); } catch (_) { /* private mode */ }
@@ -74,16 +88,17 @@
         aiButton.disabled = busy || takeup.state === "running";
         level.disabled = aiLive;
 
+        const aiLabel = ai.difficulty === ai.model ? ai.model : `${ai.difficulty} (${ai.model})`;
         let text;
         if (ai.state === "running") {
-            text = `Running ${ai.difficulty} (${ai.model}, up to ${ai.accel} m/s²) for ${elapsed(ai.started)}. ` +
+            text = `Running ${aiLabel}, up to ${ai.accel} m/s² for ${elapsed(ai.started)}. ` +
                 "Stop brakes the mallet, returns it to the centre and switches the drives off.";
         } else if (ai.state === "stopping") {
             text = "Stopping: braking, returning to the centre, then switching the drives off…";
         } else if (ai.state === "exited") {
             const how = ai.exit_code === 0 ? "ended normally"
                 : ai.exit_code === null || ai.exit_code === undefined ? "ended" : `ended with an error (exit code ${ai.exit_code})`;
-            text = `Last session (${ai.difficulty}, ${ai.model}) ${how}. The drives are off.`;
+            text = `Last session (${aiLabel}) ${how}. The drives are off.`;
         } else {
             text = "Not running.";
         }
