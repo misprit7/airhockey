@@ -35,9 +35,13 @@ from airhockey.thermal import DEFAULT_MODEL
 #                     is not being struck
 #   own_corner        1 at the tick a puck the learner sent there slowly comes
 #                     to lie in a back-corner pocket (see CORNER_POCKET)
+# Round 7 (2026-11-26, sim2real smoothness study):
+#   substep_accel_effort  seconds x max(peak_accel^2 - thresh^2, 0) / cap^2 (2.5 ms substep peak)
+#   jerk_effort           seconds x (max(|da/dt| - jerk_threshold, 0) / 1000)^2
+#   incoming_cap          seconds x clip((cap - thresh) / (limit - thresh), 0, 1)^2 on incoming pucks
 MOTION_COLUMNS = ("accel_duty_s", "accel_duty", "reversals", "far_half_s", "far_cap_s", "far_cap",
                   "guard_changed", "guard_unresolved", "accel_effort", "idle_path", "dead_puck_s",
-                  "dead_puck_cap", "own_corner")
+                  "dead_puck_cap", "own_corner", "substep_accel_effort", "jerk_effort", "incoming_cap")
 # The dead-puck clock starts when the puck is on the own half, within reach and
 # slower than DEAD_PUCK_SPEED, and then runs until a release above
 # DEAD_PUCK_RELEASE (or the puck leaves reach, or a goal): a nudge neither
@@ -313,6 +317,12 @@ class NeuralTrainingEnv(ArrivalEnv):
         rail_rest_drill_fraction=0.0,
         defense_motion_scale=1.0,
         incoming_motion_scale=1.0,
+        substep_accel_effort_weight=0.0,
+        substep_accel_effort_threshold=40.0,
+        jerk_weight=0.0,
+        jerk_threshold=200.0,
+        incoming_cap_weight=0.0,
+        incoming_cap_threshold=35.0,
         edge_drill_max_load=None,
         fringe_drill_max_load=None,
         # Share of stationary drills with a slow puck on the back rail
@@ -582,6 +592,20 @@ class NeuralTrainingEnv(ArrivalEnv):
         if not np.isfinite(incoming_motion_scale) or incoming_motion_scale < 1:
             raise ValueError("incoming_motion_scale must be finite and at least 1")
         self.incoming_motion_scale = incoming_motion_scale
+        for value in (substep_accel_effort_weight, substep_accel_effort_threshold,
+                      jerk_weight, jerk_threshold, incoming_cap_weight):
+            if not np.isfinite(value) or value < 0:
+                raise ValueError("substep/jerk/incoming-cap weights and thresholds must be finite and nonnegative")
+        if not np.isfinite(incoming_cap_threshold) or incoming_cap_threshold <= 0:
+            raise ValueError("incoming_cap_threshold must be finite and positive")
+        self.substep_accel_effort_weight = float(substep_accel_effort_weight)
+        self.substep_accel_effort_threshold = float(substep_accel_effort_threshold)
+        self.jerk_weight = float(jerk_weight)
+        self.jerk_threshold = float(jerk_threshold)
+        self.incoming_cap_weight = float(incoming_cap_weight)
+        self.incoming_cap_threshold = float(incoming_cap_threshold)
+        self._prev_realized_accel = np.zeros((n_envs, 2))
+        self._has_prev_accel = np.zeros(n_envs, bool)
         if edge_drill_max_load is not None and not 0.05 < edge_drill_max_load <= 1:
             raise ValueError("edge_drill_max_load must be above 0.05 and at most 1")
         self.edge_drill_max_load = edge_drill_max_load
@@ -1929,6 +1953,8 @@ class NeuralTrainingEnv(ArrivalEnv):
             self.people.restart(self._people_row[playing], strike=self.strike_drill[playing])
         self._velocity_ring[:, ids] = 0
         self._reversal_clock[ids] = np.inf
+        self._prev_realized_accel[ids] = 0
+        self._has_prev_accel[ids] = False
         self.dead_puck_clock[ids] = 0
         # A puck placed in a pocket by a reset was not sent there by anyone.
         self._pocket_inside[ids] = self._in_corner_pocket()[ids]
@@ -2157,6 +2183,8 @@ class NeuralTrainingEnv(ArrivalEnv):
         self.load_cost[:] = 0
         self.peak_accel[:] = 0
         scores, conceded = e.score_agent.copy(), e.score_opponent.copy()
+        previous_aimed = self.aimed_count[0].copy()
+        previous_edge_recoveries = self.edge_recovery_count[0].copy()
         previous_turnovers = self.turnovers[0].copy()
         old_own = e.puck_y < 1
         b.referee_active_mask = self.kind == 3
@@ -2330,7 +2358,15 @@ class NeuralTrainingEnv(ArrivalEnv):
         # airhockey.playability measure them.
         limit = b._agent_dyn["max_accel"]
         velocity = np.column_stack((b._agent_dyn["vx"], b._agent_dyn["vy"]))
-        realized = np.linalg.norm(velocity - old_velocity, axis=1) / b.action_dt
+        realized_vec = (velocity - old_velocity) / b.action_dt
+        realized = np.linalg.norm(realized_vec, axis=1)
+        jerk_mag = np.where(
+            self._has_prev_accel,
+            np.linalg.norm(realized_vec - self._prev_realized_accel, axis=1) / b.action_dt,
+            0.0,
+        )
+        self._prev_realized_accel[:] = realized_vec
+        self._has_prev_accel[:] = True
         over = realized > self.accel_duty_threshold
         far = e.puck_y > self.cfg.height / 2
         cap_excess = np.clip((cap - self.far_cap_threshold) / np.maximum(limit - self.far_cap_threshold, 1e-9), 0, 1)
@@ -2379,13 +2415,18 @@ class NeuralTrainingEnv(ArrivalEnv):
         self._pocket_counted |= wedged
         self._pocket_inside = pocket
         effort = np.maximum(realized ** 2 - self.accel_effort_threshold ** 2, 0) / limit ** 2
+        substep_effort = np.maximum(self.peak_accel ** 2 - self.substep_accel_effort_threshold ** 2, 0) / limit ** 2
+        jerk_effort = (np.maximum(jerk_mag - self.jerk_threshold, 0) / 1000.0) ** 2
+        approaching = (e.puck_vy <= -2.0) & (self.elapsed - self.contact_clock[0] >= DEFENSE_MOTION_STRIKE_SECONDS)
+        inc_cap_excess = np.clip((cap - self.incoming_cap_threshold) / np.maximum(limit - self.incoming_cap_threshold, 1e-9), 0, 1) ** 2
         motion = np.column_stack((
             b.action_dt * over, b.action_dt * over * np.minimum(realized / limit, 1),
             self._reversal_events(velocity), b.action_dt * far,
             b.action_dt * (idle_cap & (cap > self.far_cap_threshold)), b.action_dt * idle_cap * cap_excess,
             guarded[0], guarded[1], b.action_dt * effort,
             b.action_dt * calm * np.linalg.norm(velocity, axis=1), b.action_dt * dead,
-            b.action_dt * dithering * np.maximum(fraction - 0.05, 0), wedged))
+            b.action_dt * dithering * np.maximum(fraction - 0.05, 0), wedged,
+            b.action_dt * substep_effort, b.action_dt * jerk_effort, b.action_dt * approaching * inc_cap_excess))
         self.motion_totals += motion
         # Hard acceleration costs more outside the learner's own possession
         # (2026-11-19, from the table: half the goals v4.1.2 / v4.3.12
@@ -2425,6 +2466,10 @@ class NeuralTrainingEnv(ArrivalEnv):
                        + self.idle_speed_weight * game * motion[:, 9])
         if self.dead_puck_cap_weight or self.own_corner_weight:
             reward -= self.dead_puck_cap_weight * motion[:, 11] + self.own_corner_weight * motion[:, 12]
+        if self.substep_accel_effort_weight or self.jerk_weight or self.incoming_cap_weight:
+            reward -= (harder * (self.substep_accel_effort_weight * motion[:, 13]
+                                 + self.jerk_weight * motion[:, 14])
+                       + self.incoming_cap_weight * motion[:, 15])
         # Small action-change cost, not a cap on learned rapid responses.
         reward -= 0.002 * ((action - previous_action) ** 2).sum(axis=1)
         skill = self.kind != 3
@@ -2568,6 +2613,8 @@ class NeuralTrainingEnv(ArrivalEnv):
             motion=motion.astype(np.float32),
             dead_puck_clock=self.dead_puck_clock.astype(np.float32),
             anchor_zone=anchor_zone,
+            step_success=((self.aimed_count[0] > previous_aimed)
+                          | (self.edge_recovery_count[0] > previous_edge_recoveries)),
         )
         return (
             obs,

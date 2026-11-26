@@ -1311,7 +1311,13 @@ def test_recipe_is_v4s_command_continued_with_the_table_options():
                                                                          "rail_rest_drill_fraction", "defense_motion_scale",
                                                                          "incoming_motion_scale", "edge_drill_max_load",
                                                                          "fringe_drill_max_load", "mirror_success_weight",
-                                                                         "mirror_success_cap"}
+                                                                         "mirror_success_cap",
+                                                                         "substep_accel_effort_weight", "substep_accel_effort_threshold",
+                                                                         "jerk_weight", "jerk_threshold",
+                                                                         "incoming_cap_weight", "incoming_cap_threshold",
+                                                                         "caps_temporal_weight", "caps_temporal_dv_gate",
+                                                                         "caps_spatial_weight", "caps_spatial_noise_mm",
+                                                                         "mirror_verified_weight", "mirror_verified_max_load"}
         assert args.body_accel is None and "--body-accel" not in cmd
 
 
