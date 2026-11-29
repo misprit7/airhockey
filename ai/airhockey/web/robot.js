@@ -151,7 +151,10 @@
             ? "Motor controller: off. It starts by itself when you press a button above."
             : aiLive ? "Motor controller: running the AI session."
             : hardwareOn ? "Motor controller: on, drives energized for manual control."
-            : "Motor controller: on and idle, drives off.";
+            : "Motor controller: on and idle, drives off." +
+                (status.master_idle_off_s != null
+                    ? ` It shuts down by itself if unused for ${Math.ceil(status.master_idle_off_s / 60)} more min.`
+                    : "");
         stop.classList.toggle("hidden", !(status.master && status.master_owned));
         stop.disabled = busy || aiLive || takeupLive || hardwareOn;
 

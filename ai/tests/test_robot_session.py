@@ -383,3 +383,48 @@ def test_a_dead_master_this_page_did_not_start_is_reported_not_stopped(tmp_path)
                      master_running=lambda: True, master_launcher=lambda root: None)
     with pytest.raises(RuntimeError, match="motor hub"):
         s.ensure_master()
+
+
+def test_an_unused_motor_controller_shuts_itself_down(tmp_path):
+    import subprocess
+    import sys
+    child = ("import signal, sys, time\n"
+             "signal.signal(signal.SIGINT, lambda *a: sys.exit(0))\n"
+             "time.sleep(30)  # cdpr_master\n")
+    procs = []
+
+    def launch(root):
+        proc = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+        procs.append(proc)
+        return proc
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    (tmp_path / "logs" / "cdpr_master.log").write_text("Listening on localhost:8421\n")
+    clients = [0]
+    s = RobotSession(root=tmp_path, lost_devices=lambda: [], client_factory=lambda: FakeClient([]),
+                     master_running=lambda: bool(procs) and procs[-1].poll() is None,
+                     master_launcher=launch, master_clients=lambda: clients[0])
+    try:
+        assert s.ensure_master() is True
+        time.sleep(0.3)
+        t0 = time.time()
+        assert s.shut_down_idle_master(t0 + 60) is False              # not idle long enough
+        assert 0 < s.status()["master_idle_off_s"] <= s.MASTER_IDLE_S
+        s.hardware_ui = 1                                              # in use: the clock restarts
+        assert s.shut_down_idle_master(t0 + 2 * s.MASTER_IDLE_S) is False
+        s.hardware_ui = 0
+        clients[0] = 1                                                 # a terminal tool on it
+        assert s.shut_down_idle_master(t0 + 4 * s.MASTER_IDLE_S) is False
+        clients[0] = 0
+        assert s.shut_down_idle_master(t0 + 4.5 * s.MASTER_IDLE_S) is False
+        assert s.shut_down_idle_master(t0 + 6 * s.MASTER_IDLE_S) is True
+        assert procs[0].poll() == 0 and s.status()["master_owned"] is False
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+
+
+def test_idle_shutdown_leaves_a_master_started_elsewhere_alone(tmp_path):
+    s = RobotSession(root=tmp_path, lost_devices=lambda: [], master_running=lambda: True,
+                     master_clients=lambda: 0)
+    assert s.shut_down_idle_master(time.time() + 10 * s.MASTER_IDLE_S) is False

@@ -25,6 +25,14 @@ from airhockey.vision_service import SERVICE as VISION
 
 app = FastAPI()
 
+
+@app.on_event("startup")
+def _start_master_idle_watch():
+    # An unused motor controller shuts itself down. At startup, not import:
+    # a test that imports this module must never stop the table's controller.
+    ROBOT.start_idle_watch()
+
+
 WEB_DIR = Path(__file__).parent / "web"
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
 RECORDINGS_DIR.mkdir(exist_ok=True)

@@ -74,6 +74,18 @@ def master_listening(port: int = MASTER_PORT) -> bool:
 RECENT_VERSION_LIMIT = 20
 
 
+def master_clients(port: int = MASTER_PORT) -> int:
+    """Connections open to the master's port (a terminal play.sh or tool
+    using a master this UI started), read from the kernel's table."""
+    try:
+        rows = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    except OSError:
+        return 0
+    suffix = f":{port:04X}"
+    return sum(1 for row in rows
+               if len(f := row.split()) > 3 and f[1].endswith(suffix) and f[3] == "01")
+
+
 def difficulty_modes(recent_versions: int = RECENT_VERSION_LIMIT) -> list[dict]:
     """Difficulty levels plus recent registered model versions for the UI selector."""
     data = models.registry()
@@ -159,9 +171,15 @@ def _launch_master(root: Path) -> subprocess.Popen:
 
 class RobotSession:
     MASTER_START_TIMEOUT_S = 25.0
+    # A motor controller this page started shuts itself down after this long
+    # unused (the user, 2026-11-29): idle it holds realtime priority, the
+    # drives' USB hub and the Teensy, which no other tool can open meanwhile.
+    # The next button starts a fresh one in a few seconds.
+    MASTER_IDLE_S = 600.0
 
     def __init__(self, root: Path = ROOT, client_factory=None, master_running=master_listening,
-                 master_launcher=_launch_master, realtime=realtime_available, lost_devices=None):
+                 master_launcher=_launch_master, realtime=realtime_available, lost_devices=None,
+                 master_clients=master_clients):
         self.root = Path(root)
         # Asked once: the limit cannot change while this process lives.
         self._realtime_check, self._realtime = realtime, None
@@ -174,6 +192,8 @@ class RobotSession:
         if lost_devices is None:
             from airhockey.hardware import master_lost_devices as lost_devices   # noqa: PLC0415
         self._lost_devices = lost_devices
+        self._master_clients = master_clients
+        self._master_used = time.time()
         self._master_lock = threading.Lock()
         self._master_proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -221,6 +241,7 @@ class RobotSession:
         on USB, or the drives' supply is off.
         """
         with self._master_lock:
+            self._master_used = time.time()
             self._replace_dead_master_locked()
             if self._master_running():
                 return False
@@ -244,6 +265,38 @@ class RobotSession:
                                + (f" (exit code {proc.returncode})" if proc.poll() is not None else " in time")
                                + ". Are the motors powered and the Teensy plugged in? Its log ends:\n"
                                + self._master_log_tail())
+
+    def _master_busy(self) -> bool:
+        return (self.ai_running() or self._takeup.get("state") == "running"
+                or self.hardware_ui > 0 or self._master_clients() > 0)
+
+    def shut_down_idle_master(self, now: float | None = None) -> bool:
+        """Shut down the master this page started once nothing has used it
+        for MASTER_IDLE_S. True if it did. Called every few seconds by
+        start_idle_watch; a master started elsewhere is never touched."""
+        now = time.time() if now is None else now
+        with self._lock:
+            if self._master_busy():
+                self._master_used = now
+                return False
+            if now - self._master_used < self.MASTER_IDLE_S:
+                return False
+            with self._master_lock:
+                pid = self._master_pid()
+                if pid is None:
+                    return False
+                self._shutdown_master_locked(pid)
+        return True
+
+    def start_idle_watch(self, interval_s: float = 10.0) -> None:
+        def watch():
+            while True:
+                time.sleep(interval_s)
+                try:
+                    self.shut_down_idle_master()
+                except Exception as e:     # noqa: BLE001 — never kill the watcher
+                    print(f"[robot] idle shutdown of the motor controller failed: {e}", flush=True)
+        threading.Thread(target=watch, daemon=True, name="master-idle").start()
 
     def _master_log_tail(self, lines: int = 6) -> str:
         try:
@@ -510,7 +563,10 @@ class RobotSession:
         if self._realtime is None:
             self._realtime = bool(self._realtime_check())
         master = self._master_running()
-        return dict(master=master, master_owned=self._master_pid() is not None,
+        owned = self._master_pid() is not None
+        return dict(master=master, master_owned=owned,
+                    master_idle_off_s=(max(0.0, self.MASTER_IDLE_S - (time.time() - self._master_used))
+                                       if owned else None),
                     master_usb_lost=self._lost_devices() if master else [],
                     realtime=self._realtime, master_realtime=self._master_realtime(),
                     hardware_ui=hardware_ui, takeup=takeup, ai=ai,

@@ -632,7 +632,10 @@ goals conceded from 0.10 to 0.04 per game.
     error shows the master's last log lines, usually no Teensy or no motor
     power) and then stays up, idle with the drives off, until "Shut down
     motor controller" (only offered for a master the UI started; pid in
-    `logs/ui_master.json`). The UI's wording calls it the motor controller.
+    `logs/ui_master.json`) or until it has gone 10 minutes unused (no AI,
+    take-up, Manual control or TCP client; `MASTER_IDLE_S`,
+    `shut_down_idle_master`, 2026-11-29), so it does not sit at realtime
+    priority holding the USB devices. The UI's wording calls it the motor controller.
     `airhockey/robot_session.py` does the actions: take-up is the master's
     `TAKEUP` on a short-lived connection; the AI is `ai/bin/play.sh --difficulty <level> --tension
     <mm> --park home` as a child process (`--use-running-master` when a
