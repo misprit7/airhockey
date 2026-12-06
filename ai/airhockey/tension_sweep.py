@@ -10,10 +10,8 @@ WHY A SECOND SWEEP
     every play session since 2026-11-19); and current stood in for tension.
 
 WHAT IT DOES AT EACH POINT
-    1. ARRIVE slowly, keeping the previous point's cable adjustments (slack
-       is mostly a constant per cable; starting from zero at every point made
-       the first run wind 10 mm in a step at a time, 49 times), and record
-       the drives' currents and the camera's pose as arrived.
+    1. ARRIVE slowly with no cable adjustment and record the drives'
+       currents and the camera's pose as arrived: which cable is slack where.
     2. TENSION: wind in every cable pulling under TAUT_AMPS (1.5 mm at a
        time while it does not pull at all, then a 0.38 mm step at a time),
        pay out any over HARD_AMPS, through the firmware's per-cable TRIM, reading the currents between steps, until all four pull. Record
@@ -24,11 +22,10 @@ WHAT IT DOES AT EACH POINT
        (cable_model.tension_ratios), which to first order changes tension but
        not the pose. Record again. A -> B measures how much each cable
        stretches per amp of current (the springs, 2.10 N/mm).
-    4. Back to level A and go on. A cable that still does not pull after
+    4. Go on; the adjustments run back to zero during the move. A cable that still does not pull after
        15 mm (the firmware's limit) ends the run: that is slack left from
        enabling the drives, a job for Take up cable slack.
-    Then, with the adjustments back at zero as in play, at a few points in
-    front of the goal, an arrival from the centre
+    Then, at a few points in front of the goal, an arrival from the centre
     slowly and then at play speed, to see whether how the mallet arrives
     decides which cable is slack; and the first point once more, to see
     whether any cable slipped on its spool during the run.
@@ -308,16 +305,22 @@ class TensionSweep:
         self.records.append(rec)
         return rec
 
-    def _tension(self, point: int, target) -> None:
-        """Steps 2 and 3 at the current point, starting from the trims the
-        last point ended with (slack is mostly a constant per cable, so the
-        next point usually needs a count or two, not the whole wind-in again).
+    def _tension(self, point: int, target, pull=None) -> None:
+        """Steps 2 and 3 at the current point.
 
         Three moves, in this order of precedence:
-          too hard        all four out together in the static pattern's
-                          proportions: less tension, same pose.
           not pulling     that cable in alone, SLACK_STEP at a time. A loose
                           cable does not move the mallet until it bites.
+                          This comes first even when another cable is over
+                          HARD_AMPS: with a cable slack the other three are
+                          not in the four-cable pattern, so "all four out
+                          together" pays the slack one out further and moves
+                          the mallet (the table, 2026-12-06: point 1 was given
+                          up in 3 s with cable 2 looser than it arrived).
+                          Only above ABORT_AMPS do the pulling cables go out
+                          first, and the slack one stays where it is.
+          too hard        all four out together in the static pattern's
+                          proportions: less tension, same pose.
           pulling a bit   all four in together in the pattern (more tension,
                           same pose) while there is room under RELAX_AMPS,
                           else that cable alone, a count at a time.
@@ -328,11 +331,20 @@ class TensionSweep:
         arrived, the point is given up as "not taut" and the trims go back
         to what they were, so a turn never carries to the next point.
         """
-        pull, _ = self._pulls(SEARCH_READS)
+        # `pull`: the arrival record's reading, when the caller has just taken it.
+        # Reading again first would count an arrival over ABORT_AMPS twice and
+        # leave room for one letting-out step instead of two before the run ends.
+        if pull is None:
+            pull, _ = self._pulls(SEARCH_READS)
+        pull = np.asarray(pull, float)
         start = list(self._trim)
         trim = list(start)
         pose0 = self._camera_pose(QUICK_POSE_S)
-        share = np.clip(static_pattern(target[0], target[1], None), 0.0, 1.0)
+        # The pattern at the angle the camera sees: at the far edge it changes
+        # sign within a degree, so the assumed 135 is not good enough there.
+        share = np.clip(static_pattern(target[0], target[1], None if pose0 is None else pose0[2]), 0.0, 1.0)
+        if share.max() <= 0:
+            share = np.ones(4)
         taut = False
         relaxing = False
         relaxes = 0
@@ -340,8 +352,11 @@ class TensionSweep:
         for _ in range(MAX_STEPS):
             self._check_stop()
             was = relaxing
-            # Once a cable is over HARD, keep letting out until all are under RELAX.
-            relaxing = bool((pull > HARD_AMPS).any() or (relaxing and (pull > RELAX_AMPS).any()))
+            slack = pull < SLACK_AMPS
+            take_up = bool(slack.any() and pull.max() <= ABORT_AMPS)
+            # Once a cable is over HARD, keep letting out until all are under RELAX
+            # (not while a cable is slack: see the docstring).
+            relaxing = bool(not take_up and ((pull > HARD_AMPS).any() or (relaxing and (pull > RELAX_AMPS).any())))
             low = pull < TAUT_AMPS
             if not relaxing and not low.any():
                 taut = True
@@ -350,10 +365,10 @@ class TensionSweep:
                 relaxes += 1
                 if relaxes > 2:                 # in, out, in again: this pose will not have it
                     break
-            slack = pull < SLACK_AMPS
             if relaxing:
                 top = pull.max()
                 step = np.rint(share * (8 if top > ABORT_AMPS else 4 if top > HARD_AMPS + 0.7 else 2)).astype(int)
+                step = np.where(slack, 0, step)     # never pay out a cable that is not pulling
             elif slack.any():
                 step = np.where(slack, -SLACK_STEP, 0)
             elif pull.max() < RELAX_AMPS - 0.4:
@@ -396,11 +411,16 @@ class TensionSweep:
                 self._record(point, "taut+", target)
             self._set_trim(level_a)
 
-    def _measure_point(self, point: int, x: float, y: float, name: str, *, from_zero: bool = False) -> None:
+    def _measure_point(self, point: int, x: float, y: float, name: str) -> None:
+        """Every point starts from zero adjustment. Keeping the last point's
+        was tried on the table (2026-12-06): cable 2 needed 14 mm wound in at
+        (1245, 106) and none 600 mm along the same edge, so the kept 14 mm
+        dragged the mallet 15 mm off and a drive shut down at 8.5 A. The
+        trims run back DURING the move, which costs no time."""
         self._step(name)
-        if from_zero:
-            self._set_trim([0, 0, 0, 0])
+        self.client.set_trim([0, 0, 0, 0])
         self._go(x, y, TEST_SPEED_MM_S)
+        self._set_trim([0, 0, 0, 0])            # waits for whatever is left
         self._record(point, "arrived", (x, y))
         self._tension(point, (x, y))
 
@@ -432,7 +452,7 @@ class TensionSweep:
                         self._go(x, y, TEST_SPEED_MM_S)
                     self._record(-1 - k, f"arrived {speed_name}", (x, y))
             x, y = self.points[0]
-            self._measure_point(len(self.points), x, y, "point 1 again", from_zero=True)
+            self._measure_point(len(self.points), x, y, "point 1 again")
         except SweepAborted:
             stopped = True
         except Exception as e:                       # noqa: BLE001
@@ -705,8 +725,7 @@ def format_report(result: dict) -> str:
         lines.append("STOPPED EARLY: the numbers below use only the points measured before the stop.")
     arr = result.get("arrivals")
     if arr:
-        lines.append(f"Cables not pulling on arrival at {arr['grid_points']} grid points (each arrival keeps the "
-                     "previous point's adjustment), motors 0-3: " + " ".join(map(str, arr["slack_on_arrival"])))
+        lines.append(f"Cables not pulling on arrival (no adjustment) at {arr['grid_points']} grid points, motors 0-3: " + " ".join(map(str, arr["slack_on_arrival"])))
         w = arr.get("wound_in_mm")
         if w:
             lines.append("Cable wound in to get all four pulling, mm, motors 0-3 (negative = let out): median "

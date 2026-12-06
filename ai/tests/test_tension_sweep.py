@@ -192,7 +192,10 @@ def test_slack_on_arrival_is_reported_and_then_taken_up(tmp_path):
     radius = [geom.SPOOL_RADIUS_MM] * 3 + [geom.SPOOL_RADIUS_MM * 1.015]
     rig = Rig(radius=radius, noise=0.1, seed=5, pretension_mm=0.5)
     sweep, result = run(rig, tmp_path)
-    assert result["arrivals"]["slack_on_arrival"][3] >= 3
+    # Once: the wind-in that takes it up is kept for the points after it. (It read
+    # 3 or more while a slack cable beside a hard-pulling one made the point give up
+    # and drop its adjustment.)
+    assert result["arrivals"]["slack_on_arrival"][3] >= 1
     goal = [r for r in sweep.records if r["kind"] == "taut" and r["target"][0] > 1850]
     assert goal and all(min(r["pull"]) >= ts.TAUT_AMPS - 0.1 for r in goal)
     assert any(r["trim"][3] < 0 for r in goal)         # cable 3 had to be wound in
@@ -243,8 +246,7 @@ def test_client_parses_trim_and_amps_replies():
 
 
 def test_loose_cable_is_wound_in_fast_and_gross_slack_ends_the_run(small_grid, tmp_path):
-    # 6 mm of loose cable on motor 2: taken up in a few rounds at the first
-    # point and kept for the next ones instead of being wound in again.
+    # 6 mm of loose cable on motor 2: taken up in a few rounds, not a count at a time.
     rig = Rig()
     rig.off[2] += 6.0
     rig._settle()
@@ -256,8 +258,8 @@ def test_loose_cable_is_wound_in_fast_and_gross_slack_ends_the_run(small_grid, t
     assert first["point"] == 0 and first["trim"][2] <= -6
     assert sets.index(first["trim"]) <= 8                       # not one count per round
     second = next(r for r in sweep.records if r["kind"] == "arrived" and r["point"] == 1)
-    assert second["trim"] == first["trim"]                      # carried, not reset
-    assert result["taut_points"][0] >= 16
+    assert second["trim"] == [0, 0, 0, 0]                       # never carried to the next point
+    assert result["taut_points"][0] >= 10
     assert result["arrivals"]["wound_in_mm"]["median"][2] > 2.0
 
     # 25 mm: more than the sweep may take. It says so and stops at once.
@@ -268,3 +270,46 @@ def test_loose_cable_is_wound_in_fast_and_gross_slack_ends_the_run(small_grid, t
     sweep.run()
     assert "Take up cable slack" in sweep.result["abort_reason"] and "cable 2" in sweep.result["abort_reason"]
     assert max(r["point"] for r in sweep.records) <= 2 and rig.trim == [0, 0, 0, 0]
+
+
+def test_a_slack_cable_is_wound_in_even_while_the_others_pull_hard(tmp_path):
+    """The table, 2026-12-06, first point: cable 2 not pulling at all and 1 and 3
+    over HARD_AMPS on arrival. Letting everything out for the hard ones paid the
+    slack cable out further, moved the mallet and gave the point up with cable 2
+    still loose. The slack cable comes in first; it is never paid out."""
+    class Table:
+        def __init__(self):
+            self.trim, self.sets, self.t = [0, 0, 0, 0], [], 0.0
+
+        def set_trim(self, c):
+            self.trim = [int(v) for v in c]
+            self.sets.append(list(self.trim))
+
+        def get_trim(self):
+            return {"current": list(self.trim), "target": list(self.trim)}
+
+        def read_amps(self, reads=10):
+            bites = self.trim[2] <= -24
+            pull = np.array([0.8, 2.1, 0.5, 2.9]) if bites else np.array([0.3, 3.5, -0.09, 4.0])
+            return {"mean": (ts.TENSION_SIGN * pull).tolist(), "sd": [0.02] * 4}
+
+        def get_status(self):
+            return dict(x=1245.0, y=106.0, vx=0.0, vy=0.0, c0=0, c1=0, c2=0, c3=0)
+
+        def camera(self):
+            # the mallet shifts while cables are paid out with one slack, as it did on the table
+            out = max(0, max(self.trim))
+            return (self.t, 1246.0 + 0.45 * out, 102.0, 2.39)
+
+        def clock(self):
+            return self.t
+
+        def sleep(self, dt):
+            self.t += max(dt, 1e-3)
+
+    table = Table()
+    sweep = ts.TensionSweep(table, table.camera, log_dir=tmp_path, clock=table.clock, sleep=table.sleep)
+    sweep._tension(0, (1245.0, 106.0))
+    assert all(s[2] <= 0 for s in table.sets)                  # the slack cable was never let out
+    first = sweep.records[0]
+    assert first["kind"] == "taut" and first["trim"][2] <= -24 and min(first["pull"]) >= ts.TAUT_AMPS
