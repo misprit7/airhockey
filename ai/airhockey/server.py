@@ -596,13 +596,16 @@ async def live_game(ws: WebSocket):
                             # It needs the camera, so it turns it on, and it
                             # runs at its own caps so runs compare; the caps
                             # in force now are put back when it ends.
-                            # "sweep" is the calibration sweep
-                            # (airhockey/geometry_sweep.py), run the same way.
+                            # "sweep" is the TENSIONED calibration sweep
+                            # (airhockey/tension_sweep.py, 2026-12-06; it
+                            # replaced geometry_sweep.py on the button): same
+                            # camera and caps, its own runner, because it
+                            # tensions each cable with the firmware's TRIM.
                             kind = msg["sequence"]
                             if kind == "ring":
                                 from airhockey import ring_test
                             else:
-                                from airhockey import geometry_sweep as ring_test
+                                from airhockey import tension_sweep as ring_test
                             try:
                                 if not VISION.running:
                                     VISION.start()
@@ -620,13 +623,18 @@ async def live_game(ws: WebSocket):
                                                              ring_test.TEST_ACCEL_MM_S2)
                                 box = state.get("workspace_mm")
                                 VISION.set_boost(True)
-                                follow_test = FollowTest(
-                                    hardware_dynamics.client, camera=VISION.latest_pose_stamped,
-                                    on_status=hardware_dynamics.absorb_status,
-                                    segments=ring_test.sequence(
-                                        (box["min_x"], box["max_x"], box["min_y"], box["max_y"]) if box else None),
-                                    summarizer=ring_test.quiet_summary, drive_field="torque",
-                                    log_dir=ring_test.LOG_DIR)
+                                box_t = (box["min_x"], box["max_x"], box["min_y"], box["max_y"]) if box else None
+                                if kind == "sweep":
+                                    follow_test = ring_test.TensionSweep(
+                                        hardware_dynamics.client, camera=VISION.latest_pose_stamped,
+                                        on_status=hardware_dynamics.absorb_status, box=box_t)
+                                else:
+                                    follow_test = FollowTest(
+                                        hardware_dynamics.client, camera=VISION.latest_pose_stamped,
+                                        on_status=hardware_dynamics.absorb_status,
+                                        segments=ring_test.sequence(box_t),
+                                        summarizer=ring_test.quiet_summary, drive_field="torque",
+                                        log_dir=ring_test.LOG_DIR)
                                 follow_test.kind = kind
                                 follow_test.start()
                                 await ws.send_json({
@@ -769,7 +777,7 @@ async def live_game(ws: WebSocket):
                         if kind == "ring":
                             from airhockey import ring_test as finisher
                         else:
-                            from airhockey import geometry_sweep as finisher
+                            from airhockey import tension_sweep as finisher
                         result = await asyncio.to_thread(finisher.finish, ft)
                         print(f"  {kind}:\n    " + result["text"].replace("\n", "\n    "))
                         await ws.send_json({"type": "follow_test", "state": "done", "sequence": kind,

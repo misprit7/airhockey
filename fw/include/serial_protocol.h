@@ -20,6 +20,14 @@
 //                    TAKEUP calls it one step at a time and reads drive
 //                    current in between. Usable before CAL.
 //
+//   TRIM [c0 c1 c2 c3]
+//                    Per-cable length trim in step counts (positive =
+//                    longer, at most +-40 = 15 mm), added to each motor's
+//                    target while the timer runs and walked there at 4 mm/s
+//                    (fw/include/cable_trim.h). With no arguments, reports.
+//                    Replies OK TRIM cur0..cur3 target0..target3. CAL
+//                    clears them. The status counts include trims.
+//
 //   RELEASE          Release previously applied tension.
 //                    Blocking on Teensy side. Send after stopping motion.
 //

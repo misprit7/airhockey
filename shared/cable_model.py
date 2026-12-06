@@ -84,3 +84,51 @@ def measured_lengths(counts: np.ndarray, cpr: np.ndarray) -> np.ndarray:
     """Relative cable lengths (mm) from raw drive encoder counts."""
     mm_per_count = (2.0 * np.pi * geom.SPOOL_RADIUS_MM) / cpr
     return -RETRACT_SIGN[None, :] * counts * mm_per_count[None, :]
+
+
+def pull_directions(anchors, centers, thetas, *, chirality=CHIRALITY,
+                    spool_r=None, attach_r=None, sides=None):
+    """Unit vectors along each free cable, from its pivot on the mallet toward
+    the point where it leaves its spool: the direction the cable PULLS.
+
+    Toward the tangent point, not the spool's centre: at 300 mm a 48 mm spool
+    turns the cable by up to 9 degrees. Returns (pulls (P, 4, 2), pivots
+    (P, 4, 2)). Same geometry as `cable_lengths`.
+    """
+    spool_r = geom.SPOOL_RADIUS_MM if spool_r is None else spool_r
+    attach_r = geom.ATTACH_R_MM if attach_r is None else attach_r
+    sides = np.asarray(geom.WINDING_SIDE) if sides is None else np.asarray(sides)
+    centers = np.atleast_2d(centers)
+    thetas = np.atleast_1d(thetas)
+    phi = thetas[:, None] + chirality * (np.pi / 2) * np.arange(4)[None, :]
+    attach = centers[:, None, :] + attach_r * np.stack([np.cos(phi), np.sin(phi)], axis=-1)
+    delta = attach - anchors[None, :, :]
+    d = np.maximum(np.linalg.norm(delta, axis=-1), spool_r + 1e-6)
+    dp = np.sqrt(d * d - spool_r ** 2)
+    u_hat = delta / d[..., None]
+    n_hat = np.stack([-u_hat[..., 1], u_hat[..., 0]], axis=-1)
+    tdir = (spool_r / d)[..., None] * u_hat + sides[None, :, None] * (dp / d)[..., None] * n_hat
+    tangent = anchors[None, :, :] + np.asarray(spool_r)[..., None] * tdir
+    pull = tangent - attach
+    return pull / np.linalg.norm(pull, axis=-1, keepdims=True), attach
+
+
+def tension_ratios(anchors, centers, thetas, **kw):
+    """The cable tensions a mallet at rest must have, up to one common scale.
+
+    At rest the four pulls cancel in force (x, y) and in moment about the
+    mallet's centre: three equations, four tensions, so exactly one pattern
+    is allowed and only its size is free -- which is what pretension sets.
+    Scaled so the largest is 1. A negative entry means no all-taut balance
+    exists at that pose: that cable would have to push, so it goes slack.
+    Deep in the workspace the pattern is nearly uniform; in front of the goal
+    cables 0 and 3 carry about a third of what 1 and 2 do, and their share
+    swings by ~0.1 per degree the mallet turns. Returns (P, 4).
+    """
+    pull, attach = pull_directions(anchors, centers, thetas, **kw)
+    arm = attach - np.atleast_2d(centers)[:, None, :]
+    moment = arm[..., 0] * pull[..., 1] - arm[..., 1] * pull[..., 0]
+    W = np.stack([pull[..., 0], pull[..., 1], moment], axis=1)        # (P, 3, 4)
+    n = np.linalg.svd(W)[2][:, -1, :]                                  # null vector per pose
+    big = np.take_along_axis(n, np.abs(n).argmax(axis=1)[:, None], axis=1)
+    return n / big

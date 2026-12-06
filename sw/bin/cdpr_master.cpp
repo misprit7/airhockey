@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 #include <ctime>
 #include <string>
 #include <mutex>
@@ -412,6 +413,10 @@ static bool waitTeensyOK(int teensy_fd, int timeout_ms = 5000, std::string *resp
 // past max_mm without resistance, the time limit, the master stopping, or
 // ANY byte from the client (so a second command, or closing the socket, is
 // the stop button).
+// Mirrors TRIM_MAX_COUNTS in fw/include/cable_trim.h (the firmware refuses
+// beyond it too); checked here so a bad request never reaches the Teensy.
+static const int TRIM_LIMIT_COUNTS = 40;
+
 static const int TAKEUP_STEPS = 1;
 static const double TAKEUP_STEP_MM =
     TAKEUP_STEPS * SPOOL_CIRCUMFERENCE_MM / MotorHardware::STEP_INPUT_COUNTS_PER_REV;
@@ -568,7 +573,8 @@ static int handleCommand(const char *line, ClearPath &robot, int client_fd, int 
     }
     if (g_motor_load && (strncmp(line, "CMD ", 4) == 0 || strncmp(line, "ENABLE", 6) == 0 ||
         strncmp(line, "DISABLE", 7) == 0 || strncmp(line, "LIMITS", 6) == 0 || strncmp(line, "RAMP", 4) == 0 ||
-        strncmp(line, "PRETENSION", 10) == 0 || strncmp(line, "TAKEUP", 6) == 0))
+        strncmp(line, "PRETENSION", 10) == 0 || strncmp(line, "TAKEUP", 6) == 0 ||
+        strncmp(line, "TRIM", 4) == 0))
         g_motor_load->command(line, loadMonotonic());
     char resp[1024];
     // speed MUST be initialized: "CMD x y" parses two fields (sscanf >= 2
@@ -924,6 +930,81 @@ static int handleCommand(const char *line, ClearPath &robot, int client_fd, int 
             g_sampler = std::thread(sampleDrives, &robot, seconds, std::string(path),
                                     torque ? LoadField::TorqueAmps : LoadField::Encoder);
             snprintf(resp, sizeof(resp), "OK SAMPLE %s\n", path);
+        }
+
+    } else if (strncmp(line, "TRIM", 4) == 0) {
+        // "TRIM" reports and "TRIM c0 c1 c2 c3" sets each cable's length trim
+        // in step counts, positive = longer (fw/include/cable_trim.h). The
+        // Teensy walks each trim to its target at 4 mm/s while it holds; the
+        // reply is "OK TRIM current x4 target x4", so the caller polls until
+        // they agree. For the tensioned calibration sweep, which winds in a
+        // slack cable and pays out a hard-pulling one at a held point.
+        long c[4];
+        char extra;
+        int got = sscanf(line + 4, "%ld %ld %ld %ld %c", &c[0], &c[1], &c[2], &c[3], &extra);
+        bool ok = got == EOF || got == 4;
+        for (int m = 0; ok && got == 4 && m < 4; m++)
+            ok = c[m] >= -TRIM_LIMIT_COUNTS && c[m] <= TRIM_LIMIT_COUNTS;
+        std::string reply;
+        if (!ok) {
+            snprintf(resp, sizeof(resp), "ERR TRIM takes nothing or four counts within +-%d\n",
+                     TRIM_LIMIT_COUNTS);
+        } else if (g_fault) {
+            snprintf(resp, sizeof(resp), "ERR fault: re-enable first\n");
+        } else if (got == 4 && !g_motors_enabled) {
+            snprintf(resp, sizeof(resp), "ERR motors not enabled\n");
+        } else {
+            char cmd[96];
+            if (got == 4)
+                snprintf(cmd, sizeof(cmd), "TRIM %ld %ld %ld %ld\n", c[0], c[1], c[2], c[3]);
+            else
+                snprintf(cmd, sizeof(cmd), "TRIM\n");
+            sendTeensy(teensy_fd, cmd);
+            if (waitTeensyOK(teensy_fd, 1000, &reply) && reply.find("OK TRIM ") == 0) {
+                if (got == 4) logf("  trim -> %ld %ld %ld %ld counts\n", c[0], c[1], c[2], c[3]);
+                snprintf(resp, sizeof(resp), "%s\n", reply.c_str());
+            } else {
+                snprintf(resp, sizeof(resp), "ERR firmware TRIM unavailable; flash the current firmware image\n");
+            }
+        }
+
+    } else if (strncmp(line, "AMPS", 4) == 0) {
+        // "AMPS [reads]": every drive's measured current, `reads` reads each
+        // (1..60, default 10), one drive after another, as the mean then the
+        // standard deviation, signed as the drives report them. Read only,
+        // and it gives way to the fault watchdog like SAMPLE. The tensioned
+        // sweep reads it between trims; ~10 ms a round on the rig.
+        int reads = 10;
+        char extra;
+        int got = sscanf(line + 4, "%d %c", &reads, &extra);
+        if (!(got == EOF || got == 1) || reads < 1 || reads > 60) {
+            snprintf(resp, sizeof(resp), "ERR AMPS takes reads 1..60\n");
+        } else if (!g_motors_enabled || g_fault) {
+            snprintf(resp, sizeof(resp), "ERR motors not enabled\n");
+        } else if (g_sampling) {
+            snprintf(resp, sizeof(resp), "ERR sampling already running\n");
+        } else {
+            double sum[4] = {0, 0, 0, 0}, sq[4] = {0, 0, 0, 0};
+            int n[4] = {0, 0, 0, 0};
+            for (int r = 0; r < reads && !g_stop; r++)
+                for (unsigned node = 0; node < 4 && !g_stop; node++) {
+                    LoadValue v = readYielding(robot, node, LoadField::TorqueAmps);
+                    if (!v.valid || !std::isfinite(v.value)) continue;
+                    sum[node] += v.value;
+                    sq[node] += v.value * v.value;
+                    n[node]++;
+                }
+            if (!n[0] || !n[1] || !n[2] || !n[3]) {
+                snprintf(resp, sizeof(resp), "ERR drives unreadable\n");
+            } else {
+                double mean[4], sd[4];
+                for (int m = 0; m < 4; m++) {
+                    mean[m] = sum[m] / n[m];
+                    sd[m] = std::sqrt(std::max(0.0, sq[m] / n[m] - mean[m] * mean[m]));
+                }
+                snprintf(resp, sizeof(resp), "OK AMPS %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+                         mean[0], mean[1], mean[2], mean[3], sd[0], sd[1], sd[2], sd[3]);
+            }
         }
 
     } else if (strncmp(line, "QUIT", 4) == 0) {

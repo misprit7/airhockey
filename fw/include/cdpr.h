@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include "cdpr_config.h"
 #include "motion_profile.h"
+#include "cable_trim.h"
 
 // ============================================================================
 // CDPR — Cable-Driven Parallel Robot motion controller
@@ -101,6 +102,12 @@ public:
   // stopped. For the host's slack take-up (SLACK).
   void retractMotors(uint8_t mask, int32_t steps, float speed_mm_s = 10.0f);
 
+  // Per-cable length trim, in step counts, positive = longer (cable_trim.h).
+  // Applied by the ISR at TRIM_SPEED_MM_S while the timer runs; cleared by
+  // begin() (CAL). setTrim clamps to +-TRIM_MAX_COUNTS.
+  void setTrim(const int32_t counts[NUM_MOTORS]);
+  void getTrim(int32_t current[NUM_MOTORS], int32_t target[NUM_MOTORS]) const;
+
   void startTimer();
   void stopTimer();
 
@@ -144,6 +151,10 @@ private:
 
   // ── Motor physical state ──
   volatile int32_t motorCounts_[NUM_MOTORS];  // actual step count (ground truth)
+
+  // ── Per-cable trim (written by the ISR; setTrim guards with noInterrupts) ──
+  CableTrim trim_;
+  uint32_t trimInterval_ = 1;
 
   // ── Tension ──
   float tensionMm_ = 0;  // how much tension was applied (for release)

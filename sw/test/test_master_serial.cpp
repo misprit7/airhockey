@@ -302,7 +302,70 @@ static void test_takeup_command_is_refused_while_running_or_malformed() {
     for (int fd : {tcp[0], tcp[1], serial[0], serial[1]}) close(fd);
 }
 
+// ── TRIM and AMPS ───────────────────────────────────────────────────────
+static void test_trim_forwards_to_the_firmware_and_returns_its_report() {
+    int tcp[2], serial[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, tcp) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, serial) == 0);
+    assert(fcntl(serial[0], F_SETFL, O_NONBLOCK) == 0);
+    std::thread firmware([&]() {
+        for (const char *expect : {"TRIM -3 0 5 40\n", "TRIM\n"}) {
+            char cmd[64] = {};
+            assert(read(serial[1], cmd, sizeof(cmd)-1) > 0);
+            assert(!strcmp(cmd, expect));
+            const char reply[] = "OK TRIM -1 0 2 9 -3 0 5 40\n";
+            assert(write(serial[1], reply, sizeof(reply)-1) == sizeof(reply)-1);
+        }
+    });
+    ClearPath disconnected_robot;
+    g_fault = false;
+    g_motors_enabled = true;
+    for (const char *text : {"TRIM -3 0 5 40", "TRIM"}) {
+        assert(handleCommand(text, disconnected_robot, tcp[0], serial[0]) == 1);
+        char response[256] = {};
+        assert(read(tcp[1], response, sizeof(response)-1) > 0);
+        assert(!strcmp(response, "OK TRIM -1 0 2 9 -3 0 5 40\n"));
+    }
+    firmware.join();
+    g_motors_enabled = false;
+    for (int fd : {tcp[0], tcp[1], serial[0], serial[1]}) close(fd);
+}
+
+static void test_trim_and_amps_refuse_without_touching_the_teensy() {
+    int tcp[2], serial[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, tcp) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, serial) == 0);
+    assert(fcntl(serial[1], F_SETFL, O_NONBLOCK) == 0);
+    ClearPath disconnected_robot;
+    auto command = [&](const char *text, const char *prefix) {
+        assert(handleCommand(text, disconnected_robot, tcp[0], serial[0]) == 1);
+        char reply[256] = {};
+        assert(read(tcp[1], reply, sizeof(reply)-1) > 0);
+        assert(!strncmp(reply, prefix, strlen(prefix)));
+        char byte;   // nothing reached the Teensy
+        assert(read(serial[1], &byte, 1) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    };
+    g_fault = false;
+    g_motors_enabled = true;
+    for (const char *text : {"TRIM 1 2 3", "TRIM 1 2 3 41", "TRIM 0 -41 0 0", "TRIM 1 2 3 4 5", "TRIM x"})
+        command(text, "ERR TRIM takes");
+    for (const char *text : {"AMPS 0", "AMPS 61", "AMPS x", "AMPS 5 6"})
+        command(text, "ERR AMPS takes");
+    g_sampling = true;
+    command("AMPS 5", "ERR sampling already running");
+    g_sampling = false;
+    g_motors_enabled = false;
+    command("TRIM 1 2 3 4", "ERR motors not enabled");
+    command("AMPS", "ERR motors not enabled");
+    g_fault = true;
+    command("TRIM", "ERR fault");
+    g_fault = false;
+    for (int fd : {tcp[0], tcp[1], serial[0], serial[1]}) close(fd);
+}
+
 int main() {
+    test_trim_forwards_to_the_firmware_and_returns_its_report();
+    test_trim_and_amps_refuse_without_touching_the_teensy();
     test_startup_pretension_configuration_never_moves();
     test_workspace_query_forwards_actual_firmware_bounds();
     int fd[2]; assert(pipe(fd) == 0);

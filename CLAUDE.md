@@ -328,6 +328,28 @@ Robotic air hockey table that uses reinforcement learning trained in simulation,
       ~0.9 mm (spool radius 48.43 confirmed, stretch 0-0.3 mm/A, mallet
       angle 133.7-137.0 degrees across the table) and does NOT explain the
       slack in the far cables. Reports in `logs/follow_test/`.
+    - `tension_sweep.py` (2026-12-06) - the TENSIONED calibration sweep,
+      now behind the UI's "Run calibration sweep" (it replaced
+      `geometry_sweep.py` there). Why: motor 3 is slack in front of the goal
+      in every play session since 11-19, and the old sweep dropped slack
+      points and read current as tension. At each of 7 x 7 points: record the
+      currents and camera pose on arrival, wind in / pay out single cables a
+      count at a time through the firmware's per-cable `TRIM` (reading the
+      master's `AMPS` between steps) until all four pull 0.4-3 A, record,
+      shorten along the STATIC TENSION PATTERN at that pose
+      (`shared/cable_model.tension_ratios`: four cables, three DOF, so the
+      tensions are a fixed pattern times a size -- in front of the goal
+      cables 0 and 3 carry under half of 1 and 2, swinging ~0.25 per degree
+      the mallet turns), record again, release. Plus slow vs play-speed
+      (3 m/s, 30 m/s^2) arrivals in front of the goal and the first point
+      repeated (spool slip). Fit: motor positions, per-spool radius,
+      per-cable constants, one camera-angle offset, per-pose angle (held to
+      the camera) and tension size; held-out folds as before; reports
+      stretch per amp per cable. Changes nothing on the robot. Needs the
+      firmware and master with `TRIM` / `AMPS`. Tests (simulated spring rig):
+      `tests/test_tension_sweep.py`. Logs `logs/tension_sweep/`. NOT yet run
+      on the table. Later (agreed with the user): firmware pretension per
+      cable in proportion to that pattern.
     - `follow_test_rescore.py` - Re-judge a tracking-test CSV with the
       current scoring
     - `run_policy.py` - Drives the table from a policy: heuristic bots or a
@@ -447,6 +469,11 @@ Robotic air hockey table that uses reinforcement learning trained in simulation,
     ENABLE is unchanged. Stops, drives disabled, on a drive alert, a current
     over 2.5 A, 150 mm without resistance, 120 s, or ANY byte from the
     client (closing the socket is the stop button). Only while disabled.
+    `TRIM [c0 c1 c2 c3]` (2026-12-06) sets per-cable length trims in step
+    counts (+-40, positive = longer; firmware `fw/include/cable_trim.h`,
+    applied at 4 mm/s, one count only when that motor is caught up, cleared
+    by CAL; host test `make -C fw/test`); `AMPS [n]` averages n current
+    reads per drive. Both for the tensioned sweep.
     Host tests against a simulated rig: `make -C sw test`. NOT yet run on
     the table.
   - `bin/` - Standalone diagnostics: `test_motor`, `scan_motors`, `activate`,

@@ -242,6 +242,38 @@ static void processCommand(char *line) {
     cdpr.retractMotors((uint8_t)mask, steps);
     Serial.printf("OK SLACK %u %d\n", mask, steps);
 
+  } else if (strcasecmp(cmd, "TRIM") == 0) {
+    // "TRIM" reports, "TRIM c0 c1 c2 c3" sets each cable's length trim in
+    // step counts (positive = longer, +-TRIM_MAX_COUNTS) and reports. The
+    // ISR walks each trim to its target at TRIM_SPEED_MM_S; the host polls
+    // "TRIM" until current == target. CAL clears them.
+    if (!calibrated) {
+      Serial.println("ERR not calibrated");
+      return;
+    }
+    long c[NUM_MOTORS];
+    char extra;
+    int got = sscanf(args, "%ld %ld %ld %ld %c", &c[0], &c[1], &c[2], &c[3], &extra);
+    if (got == 4) {
+      int32_t counts[NUM_MOTORS];
+      for (int i = 0; i < NUM_MOTORS; i++) {
+        if (c[i] > TRIM_MAX_COUNTS || c[i] < -TRIM_MAX_COUNTS) {
+          Serial.printf("ERR TRIM counts must be within +-%ld\n", (long)TRIM_MAX_COUNTS);
+          return;
+        }
+        counts[i] = (int32_t)c[i];
+      }
+      cdpr.setTrim(counts);
+    } else if (got > 0) {
+      Serial.println("ERR TRIM takes nothing or four counts");
+      return;
+    }
+    int32_t cur[NUM_MOTORS], tgt[NUM_MOTORS];
+    cdpr.getTrim(cur, tgt);
+    Serial.printf("OK TRIM %ld %ld %ld %ld %ld %ld %ld %ld\n",
+                  (long)cur[0], (long)cur[1], (long)cur[2], (long)cur[3],
+                  (long)tgt[0], (long)tgt[1], (long)tgt[2], (long)tgt[3]);
+
   } else if (strcasecmp(cmd, "RELEASE") == 0) {
     if (timerRunning) {
       Serial.println("ERR stop timer before releasing");

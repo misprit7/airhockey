@@ -87,6 +87,7 @@ CDPR::CDPR(const int stepPins[NUM_MOTORS], const int dirPins[NUM_MOTORS],
     stepBitmask_[i] = 0;
     dirBitmask_[i] = 0;
   }
+  trim_.reset();
 }
 
 void CDPR::begin(float calX, float calY, float theta) {
@@ -136,6 +137,9 @@ void CDPR::begin(float calX, float calY, float theta) {
     refLengths_[i] = cableLength(i, calX, calY, theta_);
     motorCounts_[i] = 0;
   }
+
+  trim_.reset();
+  trimInterval_ = trimIntervalTicks(tickRateHz_, COUNTS_PER_MM);
 
   cartX_ = calX;
   cartY_ = calY;
@@ -222,6 +226,21 @@ void CDPR::getMotorCounts(int32_t counts[NUM_MOTORS]) const {
   noInterrupts();
   for (int i = 0; i < NUM_MOTORS; i++)
     counts[i] = motorCounts_[i];
+  interrupts();
+}
+
+void CDPR::setTrim(const int32_t counts[NUM_MOTORS]) {
+  noInterrupts();
+  trim_.setTarget(counts);
+  interrupts();
+}
+
+void CDPR::getTrim(int32_t current[NUM_MOTORS], int32_t target[NUM_MOTORS]) const {
+  noInterrupts();
+  for (int i = 0; i < NUM_MOTORS; i++) {
+    current[i] = trim_.current[i];
+    target[i] = trim_.target[i];
+  }
   interrupts();
 }
 
@@ -438,9 +457,17 @@ void CDPR::tick() {
   // at 50 kHz, ISR headroom is what keeps ticks from being dropped, which
   // WOULD desynchronise the motors.
 
+  // The per-cable trim rides on the IK target. It takes a due count only
+  // from a motor that is caught up this tick, so no motor is ever owed more
+  // than one step (cable_trim.h).
   int32_t err[NUM_MOTORS];
+  for (int i = 0; i < NUM_MOTORS; i++)
+    err[i] = cableLengthToCounts(i, cartX_, cartY_) + trim_.current[i] - motorCounts_[i];
+  int32_t before[NUM_MOTORS];
+  for (int i = 0; i < NUM_MOTORS; i++) before[i] = trim_.current[i];
+  trim_.advance(trimInterval_, err);
   for (int i = 0; i < NUM_MOTORS; i++) {
-    err[i] = cableLengthToCounts(i, cartX_, cartY_) - motorCounts_[i];
+    err[i] += trim_.current[i] - before[i];
 
     if (err[i] > 0) {
       digitalWriteFast(dirPins_[i], dirLevelExtend(i));   // cable lengthens

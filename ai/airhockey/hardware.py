@@ -340,6 +340,37 @@ class CDPRClient:
             return resp.split(maxsplit=2)[2]
         raise RuntimeError(f"CDPR sample failed: {resp}")
 
+    def set_trim(self, counts) -> dict:
+        """Per-cable length trims in step counts, positive = longer (at most
+        +-40). The Teensy walks each one there at 4 mm/s while it holds; poll
+        get_trim() until current == target. Returns {'current', 'target'}."""
+        counts = [int(c) for c in counts]
+        if len(counts) != 4:
+            raise ValueError("four trims, one per cable")
+        return self._parse_trim(self._send("TRIM " + " ".join(str(c) for c in counts)))
+
+    def get_trim(self) -> dict:
+        """The trims now and where they are going: {'current', 'target'}."""
+        return self._parse_trim(self._send("TRIM"))
+
+    @staticmethod
+    def _parse_trim(resp: str) -> dict:
+        p = resp.split()
+        if len(p) != 10 or p[:2] != ["OK", "TRIM"]:
+            raise RuntimeError(f"CDPR trim failed: {resp}")
+        v = [int(x) for x in p[2:]]
+        return {"current": v[:4], "target": v[4:]}
+
+    def read_amps(self, reads: int = 10) -> dict:
+        """Each drive's measured current, `reads` reads per drive averaged:
+        {'mean': [4 A], 'sd': [4 A]}, signed as the drives report it. Read only."""
+        resp = self._send(f"AMPS {int(reads)}", timeout=max(self.RESPONSE_TIMEOUT_S, 0.05 * reads + 1.0))
+        p = resp.split()
+        if len(p) != 10 or p[:2] != ["OK", "AMPS"]:
+            raise RuntimeError(f"CDPR amps failed: {resp}")
+        v = [float(x) for x in p[2:]]
+        return {"mean": v[:4], "sd": v[4:]}
+
     def get_motor_load(self, *, metadata_only: bool = False) -> dict:
         """Read the master's cached load snapshot or recording source.
 
