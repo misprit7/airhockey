@@ -97,8 +97,12 @@ HARD_AMPS = 3.0                  # pay a cable out above this...
 RELAX_AMPS = 2.2                 # ...and with it every cable above this, so a point does
                                  # not end at the edge of HARD and tip over it on the next move
 ABORT_AMPS = 4.5                 # stop the sweep after ABORT_READS readings in a row above this
-ABORT_READS = 3                  # (an arrival can be over it once: it is let out at once)
-ABORT_NOW_AMPS = 6.5             # ...or one reading above this
+ABORT_READS = 5                  # (the far corners hold 4.5-5.7 A on arrival at 1.5 mm of
+                                 # pretension with no adjustment at all: let out at once)
+ABORT_NOW_AMPS = 7.5             # ...or one reading above this
+HOT_PCT = 75.0                   # a drive's RMS load (% of its shutdown level) at which the
+COOL_PCT = 55.0                  # sweep waits at the centre, adjustments undone, until this
+COOL_TIMEOUT_S = 180.0
 AMPS_READS = 12                  # per drive per recorded reading (~0.15 s)
 SEARCH_READS = 5                 # per drive between tensioning steps
 TRIM_SETTLE_S = 0.15             # after a trim lands, before reading
@@ -249,6 +253,59 @@ class TensionSweep:
             self.sleep(0.02)
         self.sleep(SETTLE_S)
 
+    def _retreat(self) -> None:
+        """Adjustments back to zero and the mallet to the centre, and WAIT
+        until the controller reports it there. The server holds the mallet
+        wherever the last status put it once the run ends, and the runs of
+        2026-12-06 that ended in a far corner were held there at ~5 A until
+        motor 0's RMS limit shut it down."""
+        try:
+            self.client.set_trim([0, 0, 0, 0])
+            self._trim = [0, 0, 0, 0]
+        except Exception:                            # noqa: BLE001
+            pass
+        try:
+            self.client.set_limits(TEST_SPEED_MM_S, TEST_ACCEL_MM_S2)
+            self.client.command_position(*self.centre, TEST_SPEED_MM_S)
+            deadline = self.clock() + ARRIVE_TIMEOUT_S
+            while self.clock() < deadline:
+                st = self._status()
+                if math.hypot(st["x"] - self.centre[0], st["y"] - self.centre[1]) <= ARRIVE_MM:
+                    break
+                self.sleep(0.02)
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def _rms_pct(self) -> float | None:
+        """The hottest drive's RMS load, % of its shutdown level; None if unknown."""
+        read = getattr(self.client, "get_motor_load", None)
+        if read is None:
+            return None
+        try:
+            vals = [m["rms_pct"]["value"] for m in read().get("motors", []) if m.get("rms_pct", {}).get("valid")]
+        except Exception:                            # noqa: BLE001
+            return None
+        return max(vals) if vals else None
+
+    def _cool(self) -> None:
+        hot = self._rms_pct()
+        if hot is None or hot < HOT_PCT:
+            return
+        name = self.progress["segment"]
+        self._retreat()
+        deadline = self.clock() + COOL_TIMEOUT_S
+        while True:
+            self._check_stop()
+            hot = self._rms_pct()
+            if hot is None or hot <= COOL_PCT:
+                break
+            if self.clock() > deadline:
+                raise RuntimeError(f"a drive stayed at {hot:.0f}% of its RMS limit after {COOL_TIMEOUT_S:.0f} s at the centre")
+            self.progress["segment"] = f"cooling the drives ({hot:.0f}% of the RMS limit)"
+            self.progress["elapsed_s"] = round(self.clock() - self._t0, 1)
+            self.sleep(1.0)
+        self.progress["segment"] = name
+
     def _set_trim(self, trim) -> None:
         trim = [int(max(-TRIM_LIMIT, min(TRIM_LIMIT, c))) for c in trim]
         self.client.set_trim(trim)
@@ -319,9 +376,9 @@ class TensionSweep:
                           up in 3 s with cable 2 looser than it arrived).
                           Only above ABORT_AMPS do the pulling cables go out
                           first, and the slack one stays where it is.
-          too hard        all four out together in the static pattern's
-                          proportions: less tension, same pose.
-          pulling a bit   all four in together in the pattern (more tension,
+          too hard        all four out together, each in proportion to its
+                          own pull: less tension, same pose.
+          pulling a bit   all four in together the same way (more tension,
                           same pose) while there is room under RELAX_AMPS,
                           else that cable alone, a count at a time.
         Winding one cable against three taut ones TURNS the mallet, and a
@@ -340,11 +397,6 @@ class TensionSweep:
         start = list(self._trim)
         trim = list(start)
         pose0 = self._camera_pose(QUICK_POSE_S)
-        # The pattern at the angle the camera sees: at the far edge it changes
-        # sign within a degree, so the assumed 135 is not good enough there.
-        share = np.clip(static_pattern(target[0], target[1], None if pose0 is None else pose0[2]), 0.0, 1.0)
-        if share.max() <= 0:
-            share = np.ones(4)
         taut = False
         relaxing = False
         relaxes = 0
@@ -365,6 +417,12 @@ class TensionSweep:
                 relaxes += 1
                 if relaxes > 2:                 # in, out, in again: this pose will not have it
                     break
+            # "All four together, same pose" = each cable by an amount in
+            # proportion to its OWN measured pull: the springs are alike, so
+            # that scales every tension by the same factor and the balance
+            # holds. (The computed static pattern is no use for this at the
+            # far edge: it changes sign within a degree of mallet angle.)
+            share = np.clip(pull, 0.0, None) / max(float(pull.max()), 1e-6)
             if relaxing:
                 top = pull.max()
                 step = np.rint(share * (8 if top > ABORT_AMPS else 4 if top > HARD_AMPS + 0.7 else 2)).astype(int)
@@ -418,6 +476,7 @@ class TensionSweep:
         dragged the mallet 15 mm off and a drive shut down at 8.5 A. The
         trims run back DURING the move, which costs no time."""
         self._step(name)
+        self._cool()
         self.client.set_trim([0, 0, 0, 0])
         self._go(x, y, TEST_SPEED_MM_S)
         self._set_trim([0, 0, 0, 0])            # waits for whatever is left
@@ -460,15 +519,7 @@ class TensionSweep:
             stopped = True
             abort = f"{type(e).__name__}: {e}"
         finally:
-            try:
-                self._set_trim([0, 0, 0, 0])
-            except Exception:                        # noqa: BLE001
-                pass
-            try:
-                self.client.set_limits(TEST_SPEED_MM_S, TEST_ACCEL_MM_S2)
-                self.client.command_position(*self.centre, TEST_SPEED_MM_S)
-            except Exception:                        # noqa: BLE001
-                pass
+            self._retreat()
         self.result = {"sequence": "tension sweep", "stopped_early": stopped, "abort_reason": abort,
                        "monotonic_t0": monotonic_t0, "points": [list(p) for p in self.points],
                        "probes": [list(p) for p in self.probes], "records": self.records}

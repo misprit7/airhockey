@@ -313,3 +313,31 @@ def test_a_slack_cable_is_wound_in_even_while_the_others_pull_hard(tmp_path):
     assert all(s[2] <= 0 for s in table.sets)                  # the slack cable was never let out
     first = sweep.records[0]
     assert first["kind"] == "taut" and first["trim"][2] <= -24 and min(first["pull"]) >= ts.TAUT_AMPS
+
+
+def test_an_ended_run_leaves_the_mallet_at_the_centre_and_a_hot_drive_is_waited_for(small_grid, tmp_path):
+    # Ended by a high current in the first corner: the controller must be back
+    # at the centre (the server holds the mallet wherever the run leaves it).
+    rig = Rig()
+    rig.read_amps = lambda reads=10: {"mean": [-5.0, 1.0, -1.0, 1.0], "sd": [0.0] * 4}
+    sweep = ts.TensionSweep(rig, rig.camera, log_dir=tmp_path, clock=rig.clock, sleep=rig.sleep)
+    sweep.run()
+    assert sweep.result["abort_reason"]
+    assert np.allclose(rig.cart, sweep.centre, atol=ts.ARRIVE_MM) and rig.trim == [0, 0, 0, 0]
+
+    # A drive at 80% of its RMS limit: wait at the centre until it has cooled.
+    rig = Rig()
+    load = {"pct": 80.0, "where": []}
+
+    def get_motor_load(**_):
+        load["where"].append(tuple(rig.cart))
+        load["pct"] -= 5.0
+        return {"motors": [{"rms_pct": {"valid": True, "value": load["pct"] + 5.0}}] * 4}
+    rig.get_motor_load = get_motor_load
+    sweep = ts.TensionSweep(rig, rig.camera, log_dir=tmp_path, clock=rig.clock, sleep=rig.sleep)
+    sweep.points = sweep.points[:2]
+    sweep.probes = []
+    sweep.run()
+    waited = [w for w in load["where"][1:6]]
+    assert all(np.allclose(w, sweep.centre, atol=ts.ARRIVE_MM) for w in waited)
+    assert sweep.result["abort_reason"] is None and len({r["point"] for r in sweep.records}) >= 2
