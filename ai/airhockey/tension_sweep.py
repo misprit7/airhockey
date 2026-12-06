@@ -104,6 +104,7 @@ HOT_PCT = 75.0                   # a drive's RMS load (% of its shutdown level) 
 COOL_PCT = 55.0                  # sweep waits at the centre, adjustments undone, until this
 COOL_TIMEOUT_S = 180.0
 KEEP_PRETENSION_MM = 0.4         # every point is approached with the start-up pretension let
+NEIGHBOUR_MM = 160.0             # "next to the last point": one grid step
 MAX_RELEASE = 10                 # out again down to this (at most MAX_RELEASE counts): at
                                  # 1.5 mm the top edge arrived at 8 A (2026-12-06). Not all of
                                  # it: with all four slack the mallet is not held anywhere.
@@ -178,7 +179,8 @@ class TensionSweep:
 
     def __init__(self, client, camera, on_status=None, log_dir=None,
                  clock=time.time, sleep=time.sleep,
-                 box: tuple[float, float, float, float] | None = None):
+                 box: tuple[float, float, float, float] | None = None,
+                 pretension_mm: float | None = None):
         self.client = client
         self.camera = camera
         self.on_status = on_status
@@ -205,6 +207,8 @@ class TensionSweep:
         self._t0 = 0.0
         self._trim = [0, 0, 0, 0]
         self._base = [0, 0, 0, 0]       # the adjustment every point starts from (set in run)
+        self.pretension_mm = pretension_mm
+        self._last = None               # (x, y, trims) of the last point that ended taut
         self._over = 0
 
     # ── lifecycle ────────────────────────────────────────────────────
@@ -286,11 +290,13 @@ class TensionSweep:
         the pretension the drives were enabled with, less KEEP_PRETENSION_MM.
         The sweep does its own tensioning; arriving pre-tensioned only heats
         the drives. 0 when the controller does not say what the pretension is."""
-        read = getattr(self.client, "get_motor_load", None)
-        try:
-            mm = float(read()["context"]["startup_tension_mm"]) if read else None
-        except Exception:                            # noqa: BLE001
-            mm = None
+        mm = self.pretension_mm
+        if mm is None:
+            read = getattr(self.client, "get_motor_load", None)
+            try:
+                mm = float(read()["context"]["startup_tension_mm"]) if read else None
+            except Exception:                        # noqa: BLE001
+                mm = None
         if mm is None or not math.isfinite(mm) or mm <= 0:
             return 0
         return int(max(0, min(MAX_RELEASE, round((mm - KEEP_PRETENSION_MM) / STEP_MM))))
@@ -478,6 +484,7 @@ class TensionSweep:
         # Level B: shorten along the static pattern at this pose, record, and
         # come back to level A.
         level_a = list(self._trim)
+        self._last = (float(target[0]), float(target[1]), list(level_a))
         x, y = rec["camera"] if rec["camera"] else rec["controller"]
         share = np.clip(static_pattern(x, y, rec["camera_theta"]), 0.0, 1.0)
         extra = np.rint(-EXTRA_MM / STEP_MM * share).astype(int)
@@ -496,9 +503,16 @@ class TensionSweep:
         trims run back DURING the move, which costs no time."""
         self._step(name)
         self._cool()
-        self.client.set_trim(self._base)
+        # What the last point had to LET OUT is kept for a neighbouring point
+        # (never what it wound in: that is what dragged the mallet off). Along
+        # the top edge the arrivals were 5, 7.5, 8.9, 8.8, 8.8 and then 9.2 A
+        # with nothing let out, and the point before each needed 4-8 mm out.
+        approach = list(self._base)
+        if self._last is not None and math.hypot(x - self._last[0], y - self._last[1]) <= NEIGHBOUR_MM:
+            approach = [max(b, t) for b, t in zip(self._base, self._last[2])]
+        self.client.set_trim(approach)
         self._go(x, y, TEST_SPEED_MM_S)
-        self._set_trim(self._base)              # waits for whatever is left
+        self._set_trim(approach)                # waits for whatever is left
         self._record(point, "arrived", (x, y))
         self._tension(point, (x, y))
 
@@ -799,7 +813,8 @@ def format_report(result: dict) -> str:
     arr = result.get("arrivals")
     if arr:
         rel = result.get("released_mm") or 0
-        how = f"every cable let out {rel:.1f} mm: most of the start-up pretension" if rel else "no adjustment"
+        how = ((f"every cable let out {rel:.1f} mm, most of the start-up pretension, " if rel else "")
+               + "plus whatever the neighbouring point had to let out")
         lines.append(f"Cables not pulling on arrival ({how}) at {arr['grid_points']} grid points, motors 0-3: "
                      + " ".join(map(str, arr["slack_on_arrival"])))
         w = arr.get("wound_in_mm")

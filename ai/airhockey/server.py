@@ -627,7 +627,8 @@ async def live_game(ws: WebSocket):
                                 if kind == "sweep":
                                     follow_test = ring_test.TensionSweep(
                                         hardware_dynamics.client, camera=VISION.latest_pose_stamped,
-                                        on_status=hardware_dynamics.absorb_status, box=box_t)
+                                        on_status=hardware_dynamics.absorb_status, box=box_t,
+                                        pretension_mm=getattr(hardware_dynamics, "tension_mm", None))
                                 else:
                                     follow_test = FollowTest(
                                         hardware_dynamics.client, camera=VISION.latest_pose_stamped,

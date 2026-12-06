@@ -421,6 +421,7 @@ class HardwareDynamics(MotorDynamics):
         from airhockey.hardware import CDPRClient
 
         self.geom = _geom
+        self.tension_mm = tension_mm      # the pretension asked for at ENABLE, if any
         self.sim_width = sim_width
         self.sim_half_height = sim_height / 2.0
         # A DEFAULT, deliberately conservative — the winding-side sign is
