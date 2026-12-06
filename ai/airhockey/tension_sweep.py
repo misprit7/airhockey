@@ -10,11 +10,13 @@ WHY A SECOND SWEEP
     every play session since 2026-11-19); and current stood in for tension.
 
 WHAT IT DOES AT EACH POINT
-    1. ARRIVE slowly and record the drives' currents and the camera's pose as
-       arrived: the plain picture of which cable is slack where.
-    2. TENSION: wind in every cable pulling under TAUT_AMPS, pay out any over
-       HARD_AMPS, a step (0.38 mm) at a time through the firmware's per-cable
-       TRIM, reading the currents between steps, until all four pull. Record
+    1. ARRIVE slowly, keeping the previous point's cable adjustments (slack
+       is mostly a constant per cable; starting from zero at every point made
+       the first run wind 10 mm in a step at a time, 49 times), and record
+       the drives' currents and the camera's pose as arrived.
+    2. TENSION: wind in every cable pulling under TAUT_AMPS (1.5 mm at a
+       time while it does not pull at all, then a 0.38 mm step at a time),
+       pay out any over HARD_AMPS, through the firmware's per-cable TRIM, reading the currents between steps, until all four pull. Record
        (level A): the step counts each motor actually made (trims included),
        the camera pose and the currents.
     3. ADD TENSION along the static pattern (level B): each cable shortened in
@@ -22,8 +24,11 @@ WHAT IT DOES AT EACH POINT
        (cable_model.tension_ratios), which to first order changes tension but
        not the pose. Record again. A -> B measures how much each cable
        stretches per amp of current (the springs, 2.10 N/mm).
-    4. RELEASE the trims and go on.
-    Then, at a few points in front of the goal, an arrival from the centre
+    4. Back to level A and go on. A cable that still does not pull after
+       15 mm (the firmware's limit) ends the run: that is slack left from
+       enabling the drives, a job for Take up cable slack.
+    Then, with the adjustments back at zero as in play, at a few points in
+    front of the goal, an arrival from the centre
     slowly and then at play speed, to see whether how the mallet arrives
     decides which cable is slack; and the first point once more, to see
     whether any cable slipped on its spool during the run.
@@ -90,12 +95,22 @@ PROBE_YS = (-120.0, 0.0, 120.0)  # play-speed arrivals: these y offsets from
 STEP_MM = geom.SPOOL_CIRCUMFERENCE_MM / 800.0     # one count of cable
 TENSION_SIGN = np.array([-1.0, 1.0, -1.0, 1.0])   # drive current -> pull (A)
 SLACK_AMPS = 0.25                # under this a cable is not pulling
-TAUT_AMPS = 0.40                 # every cable must reach this
-HARD_AMPS = 3.0                  # pay a cable out above this
-ABORT_AMPS = 4.5                 # stop the sweep above this
-AMPS_READS = 12                  # per drive per reading (~0.15 s)
-TRIM_SETTLE_S = 0.3              # after a trim lands, before reading
-TRIM_LIMIT = 26                  # counts (10 mm) either way, per cable
+TAUT_AMPS = 0.35                 # every cable must reach this
+HARD_AMPS = 3.0                  # pay a cable out above this...
+RELAX_AMPS = 2.2                 # ...and with it every cable above this, so a point does
+                                 # not end at the edge of HARD and tip over it on the next move
+ABORT_AMPS = 4.5                 # stop the sweep after ABORT_READS readings in a row above this
+ABORT_READS = 3                  # (an arrival can be over it once: it is let out at once)
+ABORT_NOW_AMPS = 6.5             # ...or one reading above this
+AMPS_READS = 12                  # per drive per recorded reading (~0.15 s)
+SEARCH_READS = 5                 # per drive between tensioning steps
+TRIM_SETTLE_S = 0.15             # after a trim lands, before reading
+TRIM_LIMIT = 40                  # counts (15 mm) either way: the firmware's own limit
+SLACK_STEP = 4                   # counts (1.5 mm) per round while a cable does not pull at all;
+                                 # one count once it does. 1.5 mm adds ~1.3 A at most.
+QUICK_POSE_S = 0.1               # camera look between tensioning steps
+TURN_LIMIT_DEG = 1.5             # give a point up once tensioning has turned the mallet this far
+MOVE_LIMIT_MM = 3.0              # or moved it this far
 MAX_STEPS = 45                   # tensioning rounds per point
 EXTRA_MM = 0.8                   # level B: the most-loaded cable this much shorter
 TRIM_WAIT_S = 6.0
@@ -184,6 +199,7 @@ class TensionSweep:
         self._thread: threading.Thread | None = None
         self._t0 = 0.0
         self._trim = [0, 0, 0, 0]
+        self._over = 0
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -250,17 +266,19 @@ class TensionSweep:
         self._trim = trim
         self.sleep(TRIM_SETTLE_S)
 
-    def _pulls(self) -> tuple[np.ndarray, np.ndarray]:
-        a = self.client.read_amps(AMPS_READS)
+    def _pulls(self, reads: int = AMPS_READS) -> tuple[np.ndarray, np.ndarray]:
+        a = self.client.read_amps(reads)
         pull = TENSION_SIGN * np.asarray(a["mean"], float)
-        if np.abs(pull).max() > ABORT_AMPS:
-            raise RuntimeError(f"a drive held {np.abs(pull).max():.1f} A; stopping the sweep")
+        top = float(np.abs(pull).max())
+        self._over = self._over + 1 if top > ABORT_AMPS else 0
+        if top > ABORT_NOW_AMPS or self._over >= ABORT_READS:
+            raise RuntimeError(f"a drive held {top:.1f} A; stopping the sweep")
         return pull, np.asarray(a["sd"], float)
 
-    def _camera_pose(self) -> tuple[float, float, float] | None:
-        """Median camera pose over MEASURE_S; None if the camera saw nothing."""
+    def _camera_pose(self, seconds: float = MEASURE_S) -> tuple[float, float, float] | None:
+        """Median camera pose over `seconds`; None if the camera saw nothing."""
         seen, last_t = [], None
-        end = self.clock() + MEASURE_S
+        end = self.clock() + seconds
         while self.clock() < end:
             c = self.camera() if self.camera else None
             if c is not None and c[0] != last_t:
@@ -291,46 +309,100 @@ class TensionSweep:
         return rec
 
     def _tension(self, point: int, target) -> None:
-        """Steps 2 and 3 at the current point."""
-        pull, _ = self._pulls()
-        trim = list(self._trim)
+        """Steps 2 and 3 at the current point, starting from the trims the
+        last point ended with (slack is mostly a constant per cable, so the
+        next point usually needs a count or two, not the whole wind-in again).
+
+        Three moves, in this order of precedence:
+          too hard        all four out together in the static pattern's
+                          proportions: less tension, same pose.
+          not pulling     that cable in alone, SLACK_STEP at a time. A loose
+                          cable does not move the mallet until it bites.
+          pulling a bit   all four in together in the pattern (more tension,
+                          same pose) while there is room under RELAX_AMPS,
+                          else that cable alone, a count at a time.
+        Winding one cable against three taut ones TURNS the mallet, and a
+        cable whose share of the load is near zero at this pose can only be
+        made to pull that way. The camera watches for it: once the mallet
+        has turned TURN_LIMIT_DEG or moved MOVE_LIMIT_MM from where it
+        arrived, the point is given up as "not taut" and the trims go back
+        to what they were, so a turn never carries to the next point.
+        """
+        pull, _ = self._pulls(SEARCH_READS)
+        start = list(self._trim)
+        trim = list(start)
+        pose0 = self._camera_pose(QUICK_POSE_S)
+        share = np.clip(static_pattern(target[0], target[1], None), 0.0, 1.0)
         taut = False
+        relaxing = False
+        relaxes = 0
+        turned = False
         for _ in range(MAX_STEPS):
             self._check_stop()
-            hard = pull > HARD_AMPS
+            was = relaxing
+            # Once a cable is over HARD, keep letting out until all are under RELAX.
+            relaxing = bool((pull > HARD_AMPS).any() or (relaxing and (pull > RELAX_AMPS).any()))
             low = pull < TAUT_AMPS
-            if not hard.any() and not low.any():
+            if not relaxing and not low.any():
                 taut = True
                 break
-            # Pay out the hard ones first, alone: winding in against a cable
-            # that is already near its limit only raises it further.
-            step = np.where(hard, 1, 0) if hard.any() else np.where(low, -1, 0)
+            if relaxing and not was:
+                relaxes += 1
+                if relaxes > 2:                 # in, out, in again: this pose will not have it
+                    break
+            slack = pull < SLACK_AMPS
+            if relaxing:
+                top = pull.max()
+                step = np.rint(share * (8 if top > ABORT_AMPS else 4 if top > HARD_AMPS + 0.7 else 2)).astype(int)
+            elif slack.any():
+                step = np.where(slack, -SLACK_STEP, 0)
+            elif pull.max() < RELAX_AMPS - 0.4:
+                step = np.minimum(-np.rint(share * 2).astype(int), np.where(low, -1, 0))
+            else:
+                step = np.where(low, -1, 0)
             new = [max(-TRIM_LIMIT, min(TRIM_LIMIT, int(t + d))) for t, d in zip(trim, step)]
             if new == trim:                     # every cable that should move is at its limit
                 break
             trim = new
             self._set_trim(trim)
-            pull, _ = self._pulls()
+            pull, _ = self._pulls(SEARCH_READS)
+            pose = self._camera_pose(QUICK_POSE_S) if pose0 is not None else None
+            if pose is not None and (
+                    math.hypot(pose[0] - pose0[0], pose[1] - pose0[1]) > MOVE_LIMIT_MM
+                    or (math.isfinite(pose[2]) and math.isfinite(pose0[2])
+                        and abs(math.degrees(pose[2] - pose0[2])) > TURN_LIMIT_DEG)):
+                turned = True
+                break
         rec = self._record(point, "taut" if taut else "not taut", target)
         if not taut:
+            gone = [m for m in range(4) if trim[m] <= -TRIM_LIMIT and rec["pull"][m] < SLACK_AMPS]
+            self._set_trim(start)
+            if gone and not turned:
+                raise RuntimeError(
+                    "cable " + " and ".join(str(m) for m in gone) + f" still does not pull after winding in "
+                    f"{TRIM_LIMIT * STEP_MM:.0f} mm, the most this sweep may take. That much slack is not a "
+                    "geometry error: turn Hardware off, press Take up cable slack, turn Hardware on and run the sweep again")
             return
-        # Level B: shorten along the static pattern at this pose.
+        # Level B: shorten along the static pattern at this pose, record, and
+        # come back to level A.
+        level_a = list(self._trim)
         x, y = rec["camera"] if rec["camera"] else rec["controller"]
         share = np.clip(static_pattern(x, y, rec["camera_theta"]), 0.0, 1.0)
         extra = np.rint(-EXTRA_MM / STEP_MM * share).astype(int)
         if extra.any():
-            self._set_trim([t + int(e) for t, e in zip(self._trim, extra)])
-            pull, _ = self._pulls()
+            self._set_trim([t + int(e) for t, e in zip(level_a, extra)])
+            pull, _ = self._pulls(SEARCH_READS)
             if pull.max() <= HARD_AMPS + 0.5:
                 self._record(point, "taut+", target)
+            self._set_trim(level_a)
 
-    def _measure_point(self, point: int, x: float, y: float, name: str) -> None:
+    def _measure_point(self, point: int, x: float, y: float, name: str, *, from_zero: bool = False) -> None:
         self._step(name)
-        self._set_trim([0, 0, 0, 0])
+        if from_zero:
+            self._set_trim([0, 0, 0, 0])
         self._go(x, y, TEST_SPEED_MM_S)
         self._record(point, "arrived", (x, y))
         self._tension(point, (x, y))
-        self._set_trim([0, 0, 0, 0])
 
     # ── the run ──────────────────────────────────────────────────────
 
@@ -343,7 +415,9 @@ class TensionSweep:
             self._set_trim([0, 0, 0, 0])
             for i, (x, y) in enumerate(self.points):
                 self._measure_point(i, x, y, f"point {i + 1}")
-            # Slow vs play-speed arrivals in front of the goal, both from the centre.
+            # Slow vs play-speed arrivals in front of the goal, both from the
+            # centre and with the trims at zero, as in play.
+            self._set_trim([0, 0, 0, 0])
             for k, (x, y) in enumerate(self.probes):
                 for speed_name in ("slow", "fast"):
                     self._step(f"goal arrival {k + 1} {speed_name}")
@@ -358,7 +432,7 @@ class TensionSweep:
                         self._go(x, y, TEST_SPEED_MM_S)
                     self._record(-1 - k, f"arrived {speed_name}", (x, y))
             x, y = self.points[0]
-            self._measure_point(len(self.points), x, y, "point 1 again")
+            self._measure_point(len(self.points), x, y, "point 1 again", from_zero=True)
         except SweepAborted:
             stopped = True
         except Exception as e:                       # noqa: BLE001
@@ -602,7 +676,11 @@ def arrivals(records: list[dict]) -> dict:
         turn = (None if s.get("camera_theta") is None or f.get("camera_theta") is None
                 else round(math.degrees(f["camera_theta"] - s["camera_theta"]), 2))
         probes.append(dict(target=s["target"], slow=s["pull"], fast=f["pull"], fast_minus_slow_turn_deg=turn))
-    return dict(grid_points=len(grid), slack_on_arrival=slack, goal=probes)
+    taut = np.array([r["trim"] for r in records if r["kind"] == "taut" and r["point"] >= 0], float).reshape(-1, 4)
+    wound = (None if not len(taut) else
+             dict(median=[round(float(v), 1) for v in -np.median(taut, 0) * STEP_MM],
+                  most=[round(float(v), 1) for v in -taut.min(0) * STEP_MM]))
+    return dict(grid_points=len(grid), slack_on_arrival=slack, wound_in_mm=wound, goal=probes)
 
 
 def drift(records: list[dict], n_points: int) -> dict | None:
@@ -627,8 +705,12 @@ def format_report(result: dict) -> str:
         lines.append("STOPPED EARLY: the numbers below use only the points measured before the stop.")
     arr = result.get("arrivals")
     if arr:
-        lines.append(f"On arrival (slow, before any tensioning), cables slack at {arr['grid_points']} grid points, "
-                     "motors 0-3: " + " ".join(map(str, arr["slack_on_arrival"])))
+        lines.append(f"Cables not pulling on arrival at {arr['grid_points']} grid points (each arrival keeps the "
+                     "previous point's adjustment), motors 0-3: " + " ".join(map(str, arr["slack_on_arrival"])))
+        w = arr.get("wound_in_mm")
+        if w:
+            lines.append("Cable wound in to get all four pulling, mm, motors 0-3 (negative = let out): median "
+                         + " ".join(f"{v:.1f}" for v in w["median"]) + " | most " + " ".join(f"{v:.1f}" for v in w["most"]))
         for p in arr["goal"]:
             lines.append(f"  in front of the goal at ({p['target'][0]:.0f}, {p['target'][1]:.0f}): pull in A, motors 0-3, "
                          f"slow {' '.join(f'{v:.2f}' for v in p['slow'])} | play speed {' '.join(f'{v:.2f}' for v in p['fast'])}"
@@ -670,7 +752,7 @@ def format_report(result: dict) -> str:
         lines.append("first point again at the end: taut trim changed by "
                      + " ".join(f"{v:+.2f}" for v in d["trim_change_mm"]) + " mm (motors 0-3)"
                      + ("" if d["camera_moved_mm"] is None else f", mallet {d['camera_moved_mm']:.2f} mm from before")
-                     + ". More than about 1 mm on one cable means it slipped on its spool.")
+                     + ". More than about 1.5 mm on one cable means it slipped on its spool.")
     lines.append("Nothing has been changed on the robot.")
     return "\n".join(lines)
 
