@@ -249,6 +249,12 @@ constexpr bool RETRACT_CW[NUM_MOTORS] = {true, false, true, false};
 // free — but it is NOT constant, and cable length genuinely depends on it.
 //
 // 31.5 mm, CALIPERED 2026-08-16. This is where the CABLE terminates.
+// Precisely (the user, 2026-12-06): it is the PIVOT, a nail through the
+// eye at one end of an extension spring (2.10 N/mm); the cable ties to the
+// spring's other end. The spring turns freely to lie along its cable, so
+// spring + cable is one straight line from the spool to the pivot and the
+// spring's length is a per-cable constant, absorbed at calibration. Only
+// its STRETCH (tension / k) is outside this rigid model.
 //
 // Do not confuse it with the arm MARKER radius, which is 26.5 mm — the two
 // are 5 mm apart and I confused them, which is why this constant briefly
