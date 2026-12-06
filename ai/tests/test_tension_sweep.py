@@ -341,3 +341,20 @@ def test_an_ended_run_leaves_the_mallet_at_the_centre_and_a_hot_drive_is_waited_
     waited = [w for w in load["where"][1:6]]
     assert all(np.allclose(w, sweep.centre, atol=ts.ARRIVE_MM) for w in waited)
     assert sweep.result["abort_reason"] is None and len({r["point"] for r in sweep.records}) >= 2
+
+
+def test_the_pretension_is_let_out_before_the_points_and_put_back_at_the_end(small_grid, tmp_path):
+    rig = Rig(pretension_mm=1.5)
+    rig.get_motor_load = lambda **_: {"context": {"startup_tension_mm": 1.5}, "motors": []}
+    sweep = ts.TensionSweep(rig, rig.camera, log_dir=tmp_path, clock=rig.clock, sleep=rig.sleep)
+    sweep.probes = []
+    sweep.run()
+    base = round(1.1 / ts.STEP_MM)
+    arrived = [r for r in sweep.records if r["kind"] == "arrived"]
+    assert arrived and all(r["trim"] == [base] * 4 and r["base"] == [base] * 4 for r in arrived)
+    assert sweep.result["released_mm"] == pytest.approx(base * ts.STEP_MM, abs=0.01)
+    assert rig.trim == [0, 0, 0, 0]
+    result = ts.finish(sweep)
+    assert "let out 1.1 mm" in result["text"] and result["taut_points"][0] >= 10
+    # "wound in" is counted from the released state, not from the pretensioned one.
+    assert max(result["arrivals"]["wound_in_mm"]["median"]) < 6.0

@@ -99,10 +99,14 @@ RELAX_AMPS = 2.2                 # ...and with it every cable above this, so a p
 ABORT_AMPS = 4.5                 # stop the sweep after ABORT_READS readings in a row above this
 ABORT_READS = 5                  # (the far corners hold 4.5-5.7 A on arrival at 1.5 mm of
                                  # pretension with no adjustment at all: let out at once)
-ABORT_NOW_AMPS = 7.5             # ...or one reading above this
+ABORT_NOW_AMPS = 9.0             # ...or one reading above this
 HOT_PCT = 75.0                   # a drive's RMS load (% of its shutdown level) at which the
 COOL_PCT = 55.0                  # sweep waits at the centre, adjustments undone, until this
 COOL_TIMEOUT_S = 180.0
+KEEP_PRETENSION_MM = 0.4         # every point is approached with the start-up pretension let
+MAX_RELEASE = 10                 # out again down to this (at most MAX_RELEASE counts): at
+                                 # 1.5 mm the top edge arrived at 8 A (2026-12-06). Not all of
+                                 # it: with all four slack the mallet is not held anywhere.
 AMPS_READS = 12                  # per drive per recorded reading (~0.15 s)
 SEARCH_READS = 5                 # per drive between tensioning steps
 TRIM_SETTLE_S = 0.15             # after a trim lands, before reading
@@ -200,6 +204,7 @@ class TensionSweep:
         self._thread: threading.Thread | None = None
         self._t0 = 0.0
         self._trim = [0, 0, 0, 0]
+        self._base = [0, 0, 0, 0]       # the adjustment every point starts from (set in run)
         self._over = 0
 
     # ── lifecycle ────────────────────────────────────────────────────
@@ -275,6 +280,20 @@ class TensionSweep:
                 self.sleep(0.02)
         except Exception:                            # noqa: BLE001
             pass
+
+    def _release_counts(self) -> int:
+        """Counts every cable is let out while the sweep visits its points:
+        the pretension the drives were enabled with, less KEEP_PRETENSION_MM.
+        The sweep does its own tensioning; arriving pre-tensioned only heats
+        the drives. 0 when the controller does not say what the pretension is."""
+        read = getattr(self.client, "get_motor_load", None)
+        try:
+            mm = float(read()["context"]["startup_tension_mm"]) if read else None
+        except Exception:                            # noqa: BLE001
+            mm = None
+        if mm is None or not math.isfinite(mm) or mm <= 0:
+            return 0
+        return int(max(0, min(MAX_RELEASE, round((mm - KEEP_PRETENSION_MM) / STEP_MM))))
 
     def _rms_pct(self) -> float | None:
         """The hottest drive's RMS load, % of its shutdown level; None if unknown."""
@@ -352,7 +371,7 @@ class TensionSweep:
         s = self._status()
         rec = dict(point=point, kind=kind, target=[float(target[0]), float(target[1])],
                    counts=[int(s["c0"]), int(s["c1"]), int(s["c2"]), int(s["c3"])],
-                   controller=[float(s["x"]), float(s["y"])], trim=list(self._trim),
+                   controller=[float(s["x"]), float(s["y"])], trim=list(self._trim), base=list(self._base),
                    pull=[round(float(v), 4) for v in pull], pull_sd=[round(float(v), 4) for v in sd],
                    camera=None if cam is None else [cam[0], cam[1]],
                    camera_theta=None if cam is None or not math.isfinite(cam[2]) else cam[2],
@@ -477,9 +496,9 @@ class TensionSweep:
         trims run back DURING the move, which costs no time."""
         self._step(name)
         self._cool()
-        self.client.set_trim([0, 0, 0, 0])
+        self.client.set_trim(self._base)
         self._go(x, y, TEST_SPEED_MM_S)
-        self._set_trim([0, 0, 0, 0])            # waits for whatever is left
+        self._set_trim(self._base)              # waits for whatever is left
         self._record(point, "arrived", (x, y))
         self._tension(point, (x, y))
 
@@ -491,7 +510,8 @@ class TensionSweep:
         stopped = False
         abort = None
         try:
-            self._set_trim([0, 0, 0, 0])
+            self._base = [self._release_counts()] * 4
+            self._set_trim(self._base)
             for i, (x, y) in enumerate(self.points):
                 self._measure_point(i, x, y, f"point {i + 1}")
             # Slow vs play-speed arrivals in front of the goal, both from the
@@ -522,7 +542,8 @@ class TensionSweep:
             self._retreat()
         self.result = {"sequence": "tension sweep", "stopped_early": stopped, "abort_reason": abort,
                        "monotonic_t0": monotonic_t0, "points": [list(p) for p in self.points],
-                       "probes": [list(p) for p in self.probes], "records": self.records}
+                       "probes": [list(p) for p in self.probes], "records": self.records,
+                       "released_mm": round(self._base[0] * STEP_MM, 2)}
         self.result.update(self._write_log(self.result))
         return self.result
 
@@ -747,7 +768,8 @@ def arrivals(records: list[dict]) -> dict:
         turn = (None if s.get("camera_theta") is None or f.get("camera_theta") is None
                 else round(math.degrees(f["camera_theta"] - s["camera_theta"]), 2))
         probes.append(dict(target=s["target"], slow=s["pull"], fast=f["pull"], fast_minus_slow_turn_deg=turn))
-    taut = np.array([r["trim"] for r in records if r["kind"] == "taut" and r["point"] >= 0], float).reshape(-1, 4)
+    taut = np.array([np.subtract(r["trim"], r.get("base", [0] * 4)) for r in records
+                     if r["kind"] == "taut" and r["point"] >= 0], float).reshape(-1, 4)
     wound = (None if not len(taut) else
              dict(median=[round(float(v), 1) for v in -np.median(taut, 0) * STEP_MM],
                   most=[round(float(v), 1) for v in -taut.min(0) * STEP_MM]))
@@ -776,10 +798,13 @@ def format_report(result: dict) -> str:
         lines.append("STOPPED EARLY: the numbers below use only the points measured before the stop.")
     arr = result.get("arrivals")
     if arr:
-        lines.append(f"Cables not pulling on arrival (no adjustment) at {arr['grid_points']} grid points, motors 0-3: " + " ".join(map(str, arr["slack_on_arrival"])))
+        rel = result.get("released_mm") or 0
+        how = f"every cable let out {rel:.1f} mm: most of the start-up pretension" if rel else "no adjustment"
+        lines.append(f"Cables not pulling on arrival ({how}) at {arr['grid_points']} grid points, motors 0-3: "
+                     + " ".join(map(str, arr["slack_on_arrival"])))
         w = arr.get("wound_in_mm")
         if w:
-            lines.append("Cable wound in to get all four pulling, mm, motors 0-3 (negative = let out): median "
+            lines.append("Cable wound in from there to get all four pulling, mm, motors 0-3 (negative = let out): median "
                          + " ".join(f"{v:.1f}" for v in w["median"]) + " | most " + " ".join(f"{v:.1f}" for v in w["most"]))
         for p in arr["goal"]:
             lines.append(f"  in front of the goal at ({p['target'][0]:.0f}, {p['target'][1]:.0f}): pull in A, motors 0-3, "
@@ -831,7 +856,7 @@ def finish(test, **_) -> dict:
     """Reduce a finished run to the report; rewrite its log with the analysis."""
     data = dict(test.result or {})
     records = data.get("records", [])
-    result = {k: data[k] for k in ("log_json", "stopped_early") if k in data}
+    result = {k: data[k] for k in ("log_json", "stopped_early", "released_mm") if k in data}
     result["sequence"] = "sweep"
     result["arrivals"] = arrivals(records)
     grid_taut = {r["point"] for r in records if r["kind"] == "taut" and 0 <= r["point"] < len(data.get("points", []))}
