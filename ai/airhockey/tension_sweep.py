@@ -117,6 +117,8 @@ SLACK_STEP = 4                   # counts (1.5 mm) per round while a cable does 
 QUICK_POSE_S = 0.1               # camera look between tensioning steps
 TURN_LIMIT_DEG = 1.5             # give a point up once tensioning has turned the mallet this far
 MOVE_LIMIT_MM = 3.0              # or moved it this far
+HELD_CABLES = 3                  # cables that must pull before the mallet counts as held
+LOOSE_MOVE_MM = 15.0             # while it is not held: give up only past this far from arrival
 MAX_STEPS = 45                   # tensioning rounds per point
 EXTRA_MM = 0.8                   # level B: the most-loaded cable this much shorter
 TRIM_WAIT_S = 6.0
@@ -409,8 +411,9 @@ class TensionSweep:
         Winding one cable against three taut ones TURNS the mallet, and a
         cable whose share of the load is near zero at this pose can only be
         made to pull that way. The camera watches for it: once the mallet
-        has turned TURN_LIMIT_DEG or moved MOVE_LIMIT_MM from where it
-        arrived, the point is given up as "not taut" and the trims go back
+        has turned TURN_LIMIT_DEG or moved MOVE_LIMIT_MM from where it was
+        when HELD_CABLES cables first pulled (its arrival, if they did then),
+        the point is given up as "not taut" and the trims go back
         to what they were, so a turn never carries to the next point.
         """
         # `pull`: the arrival record's reading, when the caller has just taken it.
@@ -422,6 +425,12 @@ class TensionSweep:
         start = list(self._trim)
         trim = list(start)
         pose0 = self._camera_pose(QUICK_POSE_S)
+        # The turn / move check compares against `ref`, the pose when the
+        # mallet was last seen HELD (HELD_CABLES pulling). With fewer pulling
+        # nothing holds it, the first winding shifts it a few mm, and that
+        # is not a cable dragging it off: on the table (2026-12-06) about ten
+        # points whose cables all arrived slack were given up after one step.
+        ref = pose0 if int((pull >= SLACK_AMPS).sum()) >= HELD_CABLES else None
         taut = False
         relaxing = False
         relaxes = 0
@@ -465,10 +474,18 @@ class TensionSweep:
             self._set_trim(trim)
             pull, _ = self._pulls(SEARCH_READS)
             pose = self._camera_pose(QUICK_POSE_S) if pose0 is not None else None
-            if pose is not None and (
-                    math.hypot(pose[0] - pose0[0], pose[1] - pose0[1]) > MOVE_LIMIT_MM
-                    or (math.isfinite(pose[2]) and math.isfinite(pose0[2])
-                        and abs(math.degrees(pose[2] - pose0[2])) > TURN_LIMIT_DEG)):
+            if pose is None:
+                continue
+            if int((pull >= SLACK_AMPS).sum()) < HELD_CABLES:
+                ref = None
+                if math.hypot(pose[0] - pose0[0], pose[1] - pose0[1]) > LOOSE_MOVE_MM:
+                    turned = True
+                    break
+            elif ref is None:
+                ref = pose                  # held from here on: judge movement from this pose
+            elif (math.hypot(pose[0] - ref[0], pose[1] - ref[1]) > MOVE_LIMIT_MM
+                    or (math.isfinite(pose[2]) and math.isfinite(ref[2])
+                        and abs(math.degrees(pose[2] - ref[2])) > TURN_LIMIT_DEG)):
                 turned = True
                 break
         rec = self._record(point, "taut" if taut else "not taut", target)

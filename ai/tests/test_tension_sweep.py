@@ -358,3 +358,46 @@ def test_the_pretension_is_let_out_before_the_points_and_put_back_at_the_end(sma
     assert "let out 1.1 mm" in result["text"] and result["taut_points"][0] >= 10
     # "wound in" is counted from the released state, not from the pretensioned one.
     assert max(result["arrivals"]["wound_in_mm"]["median"]) < 6.0
+
+
+def test_a_mallet_no_cable_holds_may_shift_while_the_slack_comes_in(tmp_path):
+    """The table, 2026-12-06: where all four cables arrived slack the first
+    winding shifted the loose mallet a few mm and the point was given up after
+    one step. Movement counts only from where three cables first pull."""
+    class Table:
+        def __init__(self, drag=0.0):
+            self.trim, self.t, self.drag = [0, 0, 0, 0], 0.0, drag
+
+        def set_trim(self, c):
+            self.trim = [int(v) for v in c]
+
+        def get_trim(self):
+            return {"current": list(self.trim), "target": list(self.trim)}
+
+        def read_amps(self, reads=10):
+            pull = np.array([0.8, 0.9, 0.7, 0.8]) if max(self.trim) <= -8 else np.array([0.05, 0.03, 0.06, 0.02])
+            return {"mean": (ts.TENSION_SIGN * pull).tolist(), "sd": [0.02] * 4}
+
+        def get_status(self):
+            return dict(x=1569.0, y=232.0, vx=0.0, vy=0.0, c0=0, c1=0, c2=0, c3=0)
+
+        def camera(self):
+            wound = -min(0, min(self.trim))
+            return (self.t, 1569.0 + min(6.0, 1.5 * wound) + self.drag * wound, 232.0, 2.39)
+
+        def clock(self):
+            return self.t
+
+        def sleep(self, dt):
+            self.t += max(dt, 1e-3)
+
+    table = Table()
+    sweep = ts.TensionSweep(table, table.camera, log_dir=tmp_path, clock=table.clock, sleep=table.sleep)
+    sweep._tension(0, (1569.0, 232.0))
+    assert sweep.records[0]["kind"] == "taut" and min(sweep.records[0]["pull"]) >= ts.TAUT_AMPS
+
+    # A loose mallet that keeps sliding is still given up, and the trims go back.
+    table = Table(drag=3.0)
+    sweep = ts.TensionSweep(table, table.camera, log_dir=tmp_path, clock=table.clock, sleep=table.sleep)
+    sweep._tension(0, (1569.0, 232.0))
+    assert sweep.records[0]["kind"] == "not taut" and table.trim == [0, 0, 0, 0]
