@@ -147,6 +147,8 @@
                 <h3 title="Camera: the tracker's live view of the real table (only one program can hold the camera, so it is never started for you, and the AI takes it over when it starts). State view: the cable geometry the controller believes in, beside what the camera sees.">Views &#9432;</h3>
                 <button id="btn-camera">Camera: Off</button>
                 <button id="btn-state">State view: Off</button>
+                <button id="btn-camera-calibrate" title="Re-solves where the camera is from the six reflective dots fixed to the table (four corners, two on the centre stripe). Everything the robot knows about positions comes through this: the puck, and the mallet position the drives are referenced from when they are enabled. The camera mount creeps over weeks; on 2026-12-06 a 24 mm error made the cables tight on one side and slack on the other and the mallet shake. Takes about 10 seconds: the camera view stops, 8 frames are captured, the pose is solved and checked against the centre-stripe dots (which are not used in the solve), and the view restarts. If the check fails the old calibration is kept. Clear the table first: a hand or puck over a dot hides it. Needs Hardware off and the AI stopped. While the camera view is on, the line below shows how far the dots are from where the calibration expects them.">Recalibrate camera</button>
+                <div id="camera-calib-note" class="panel-note" role="status"></div>
             </section>
 
             <section id="motor-load-panel" aria-label="Physical motor load" data-tabs="control">

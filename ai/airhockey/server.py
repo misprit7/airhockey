@@ -271,6 +271,22 @@ async def camera_status():
     return VISION.status()
 
 
+@app.post("/api/camera/calibrate")
+async def camera_calibrate():
+    """Re-solve the camera pose from the table's markers (the Views panel's
+    "Recalibrate camera"). Refused while anything is using the mallet's camera
+    position: the drives' reference must not move under an enabled robot."""
+    from airhockey import camera_calibration
+    if ROBOT.hardware_ui > 0:
+        return {"ok": False, "error": "Turn Hardware off first: the robot is using the camera's mallet position."}
+    if ROBOT.ai_running():
+        return {"ok": False, "error": "Stop the AI first: it is using the camera."}
+    if ROBOT.status()["takeup"].get("state") == "running":
+        return {"ok": False, "error": "Wait for the slack take-up to finish."}
+    result = await asyncio.to_thread(camera_calibration.recalibrate, VISION)
+    return {**result, "camera": VISION.status()}
+
+
 @app.post("/camera/{action}")
 async def camera_control(action: str):
     """start/stop the camera. It is not started automatically: only one

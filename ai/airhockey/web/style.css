@@ -1116,3 +1116,5 @@ canvas {
     overflow-wrap: anywhere;
 }
 .panel-note.bad { color: var(--amber); }
+
+#camera-calib-note { white-space: pre-line; margin-top: 6px; }

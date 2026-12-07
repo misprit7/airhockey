@@ -200,6 +200,7 @@ class VisionService:
         self._puck: dict | None = None
         self._player: dict | None = None
         self._note: str | None = None
+        self._drift: dict | None = None     # camera_calibration.marker_drift, about once a second
         self._fps = 0.0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -218,6 +219,7 @@ class VisionService:
             self._puck = self._player = None
             self._fps = 0.0
             self._note = None
+            self._drift = None
             self._started_t = time.time()
             self._generation += 1
             self._frame_seq = 0
@@ -325,7 +327,13 @@ class VisionService:
             stalled = running and (age is not None and age > 1.0 or
                                    age is None and now-self._started_t > 3.0)
             generation, seq = self._generation, self._frame_seq
+            drift = self._drift if fresh else None
+        from airhockey import camera_calibration
         return {
+            # How far the table's six markers sit from where the camera pose puts
+            # them (None until measured). `stale` asks for a recalibration.
+            "calibration": {"date": camera_calibration.calibration_date(),
+                            "warn_mm": camera_calibration.WARN_MM, **(drift or {})},
             "running": running,
             "settings": {"exposure_us": self._exposure, "gain_db": self._gain,
                          "threshold": self._threshold},
@@ -366,8 +374,10 @@ class VisionService:
             self._error = f"{type(e).__name__}: {e}"
             return
 
+        from airhockey import camera_calibration
         last = time.time()
         frame_i = 0
+        drift_t = 0.0
         try:
             while not self._stop.is_set():
                 img = stream.grab()
@@ -388,6 +398,14 @@ class VisionService:
                                              paddle_xy)
                 boost = self._boost
                 frame_i += 1
+                if now - drift_t >= 1.0 and not boost:
+                    drift_t = now
+                    try:
+                        drift = camera_calibration.marker_drift(img, known_px, K, dist, rvec, tvec)
+                    except Exception:                # noqa: BLE001 - never worth losing the tracker for
+                        drift = None
+                    with self._lock:
+                        self._drift = drift
                 if not boost or frame_i % BOOST_JPEG_EVERY == 0:
                     jpeg = self._annotate(img, known_px, pose, note, tm,
                                           K, dist, rvec, tvec, puck, player)

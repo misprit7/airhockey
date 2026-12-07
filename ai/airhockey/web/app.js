@@ -1685,8 +1685,58 @@ const cursorLine = (mm, suffix) => (mm === null
         if (last) paint(last);
     });
 
+    // Camera calibration: how far the table's dots are from where the pose
+    // puts them (measured by the server while the view is on), and the button
+    // that re-solves the pose.
+    const calibNote = document.getElementById('camera-calib-note');
+    const calibBtn = document.getElementById('btn-camera-calibrate');
+    let calibMsg = null;                 // the last recalibration's outcome, shown until the next
+    const paintCalib = (c) => {
+        if (!calibNote) return;
+        let text = '', bad = false;
+        if (c && c.drift_mm != null) {
+            bad = !!c.stale;
+            text = bad
+                ? `Camera calibration is off: the table's dots are ${c.drift_mm.toFixed(0)} mm from where it expects them. `
+                  + 'Positions of the puck and mallet are wrong by about that much. Turn Hardware off and press Recalibrate camera.'
+                : `Camera calibration: table dots within ${c.drift_mm.toFixed(1)} mm (warns at ${c.warn_mm} mm).`;
+        } else if (c && on) {
+            text = `Camera calibration: only ${c.markers_seen || 0} of the 6 table dots visible, cannot check.`;
+        }
+        if (c && c.date) text += (text ? ' ' : '') + `Last calibrated ${c.date}.`;
+        if (calibMsg) { text = calibMsg.text + (text ? '\n' + text : ''); bad = bad || calibMsg.bad; }
+        calibNote.textContent = text;
+        calibNote.classList.toggle('bad', bad);
+    };
+    if (calibBtn) {
+        calibBtn.addEventListener('click', async () => {
+            calibBtn.disabled = true;
+            calibMsg = {text: 'Recalibrating the camera (about 10 seconds)…', bad: false};
+            paintCalib(last && last.calibration);
+            try {
+                const r = await (await fetch('/api/camera/calibrate', {method: 'POST'})).json();
+                calibMsg = {text: r.ok ? r.text : r.error, bad: !r.ok};
+                if (r.camera) { last = r.camera; if (on) paint(r.camera); }
+                if (r.ok) {
+                    try {                 // the pixel-to-mm grid belongs to the old pose
+                        const g = await (await fetch('/camera/unproject')).json();
+                        grid = g.error ? null : g;
+                    } catch (_) { grid = null; }
+                }
+            } catch (e) {
+                calibMsg = {text: 'Recalibration failed: ' + e, bad: true};
+            } finally {
+                calibBtn.disabled = false;
+                paintCalib(last && last.calibration);
+            }
+        });
+    }
+
+    fetch('/camera/status').then(r => r.json()).then(s => { if (!on) paintCalib(s.calibration); }).catch(() => {});
+
     const paint = (s) => {
         last = s;
+        paintCalib(s.calibration);
         if (s.error || !s.running || s.stalled) {
             img.removeAttribute('src'); streamGeneration = null;
             status.textContent = s.error ? 'error: '+s.error
