@@ -86,22 +86,54 @@ def master_clients(port: int = MASTER_PORT) -> int:
                if len(f := row.split()) > 3 and f[1].endswith(suffix) and f[3] == "01")
 
 
+SHOT_MODES = ("auto", "mix", "free", "left", "right", "straight")
+
+
+def _free_request_share(entry: dict, root: Path = models.ROOT) -> float:
+    """Share of possessions a registered model trained with no shot request."""
+    try:
+        meta = json.loads((Path(root) / "runs" / entry["run"] / "run.json").read_text())
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+    return float((meta.get("args") or {}).get("free_request_share") or 0.0)
+
+
+def best_shot_mode(free_request_share: float) -> str:
+    """Strongest in-distribution shot mode for a model."""
+    return "auto" if float(free_request_share) > 0 else "mix"
+
+
+def resolve_shot_mode(shot_mode: str | None, free_request_share: float) -> str:
+    if shot_mode is None or shot_mode == "best":
+        return best_shot_mode(free_request_share)
+    if shot_mode not in SHOT_MODES:
+        raise ValueError(f"Unknown shot mode {shot_mode!r}; one of best, {', '.join(SHOT_MODES)}")
+    return shot_mode
+
+
 def difficulty_modes(recent_versions: int = RECENT_VERSION_LIMIT) -> list[dict]:
     """Difficulty levels plus recent registered model versions for the UI selector."""
     data = models.registry()
     out = []
     for mode in data["difficulty"]:
         version, accel = models.difficulty(mode, data)
-        trained = float(data["models"][version]["accel"])
+        entry = data["models"][version]
+        trained = float(entry["accel"])
+        free_share = _free_request_share(entry)
         out.append(dict(mode=mode, kind="level", model=version, accel=accel, trained_accel=trained,
                         latest=version == data["latest"],
+                        free_request_share=free_share,
+                        default_shot_mode=best_shot_mode(free_share),
                         note=data["difficulty"][mode].get("note")))
     versions = sorted(data["models"], key=models.parse, reverse=True)
     for version in versions[:max(0, int(recent_versions))]:
         entry = data["models"][version]
         trained = float(entry["accel"])
+        free_share = _free_request_share(entry)
         out.append(dict(mode=version, kind="version", model=version, accel=trained, trained_accel=trained,
                         latest=version == data["latest"],
+                        free_request_share=free_share,
+                        default_shot_mode=best_shot_mode(free_share),
                         date=entry.get("date"),
                         note=entry.get("summary")))
     return out
@@ -420,14 +452,19 @@ class RobotSession:
             return {}
 
     def _command(self, difficulty: str, tension_mm: float, master_running: bool,
-                 film: bool = False) -> list[str]:
+                 film: bool = False, shot_mode: str | None = None) -> list[str]:
         data = models.registry()
         if difficulty in data["difficulty"]:
+            version = data["difficulty"][difficulty]["model"]
             cmd = ["bash", "ai/bin/play.sh", "--difficulty", difficulty, "--tension", f"{tension_mm:g}"]
         else:
+            version = difficulty
             accel = float(data["models"][difficulty]["accel"])
             cmd = ["bash", "ai/bin/play.sh", "--policy", f"neural:{difficulty}",
                    "--accel", str(round(accel * 1000)), "--tension", f"{tension_mm:g}"]
+        resolved_shot = resolve_shot_mode(shot_mode, _free_request_share(data["models"][version]))
+        if resolved_shot != "mix":
+            cmd += ["--shot-type", resolved_shot]
         if master_running:
             cmd.append("--use-running-master")
         # Stop AI: brake, then return slowly to the centre of the robot's
@@ -453,13 +490,15 @@ class RobotSession:
             raise RuntimeError(f"Cannot {what}: Manual control is on in a browser tab and holds the "
                                "robot. Turn it off first.")
 
-    def start_ai(self, difficulty: str, tension_mm: float, film: bool = False) -> None:
+    def start_ai(self, difficulty: str, tension_mm: float, film: bool = False,
+                 shot_mode: str | None = None) -> None:
         tension_mm = float(tension_mm)
         if not 0 <= tension_mm <= 6:
             raise ValueError("Startup pretension must be between 0 and 6 mm")
         modes = {m["mode"]: m for m in difficulty_modes()}
         if difficulty not in modes:
             raise ValueError(f"Unknown difficulty {difficulty!r}; one of {', '.join(modes)}")
+        resolved_shot = resolve_shot_mode(shot_mode, modes[difficulty].get("free_request_share", 0.0))
         with self._lock:
             self._refuse_if_busy("start the AI")
             with self._master_lock:
@@ -475,8 +514,12 @@ class RobotSession:
                 finally:
                     client.close()
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            command = (self._command(difficulty, tension_mm, running, film=True) if film
-                       else self._command(difficulty, tension_mm, running))
+            extra = {}
+            if film:
+                extra["film"] = True
+            if shot_mode is not None:
+                extra["shot_mode"] = resolved_shot
+            command = self._command(difficulty, tension_mm, running, **extra)
             if command[:2] == ["bash", "ai/bin/play.sh"]:
                 _refuse_in_tests("run play.sh")
             with open(self.log_path, "w") as log:
@@ -488,7 +531,7 @@ class RobotSession:
             self._ai = dict(pid=self._proc.pid, started=time.time(), difficulty=difficulty,
                             model=modes[difficulty]["model"], accel=modes[difficulty]["accel"],
                             tension_mm=tension_mm, command=command, own_master=not running,
-                            film=bool(film))
+                            film=bool(film), shot_mode=resolved_shot)
             self.state_path.write_text(json.dumps(self._ai))
         self._watch_ai()
 
@@ -556,7 +599,7 @@ class RobotSession:
     def status(self) -> dict:
         with self._lock:
             running = self.ai_running()
-            ai = {k: self._ai.get(k) for k in ("started", "difficulty", "model", "accel", "tension_mm", "own_master", "film")}
+            ai = {k: self._ai.get(k) for k in ("started", "difficulty", "model", "accel", "tension_mm", "own_master", "film", "shot_mode")}
             if running:
                 ai["state"] = "stopping" if self._ai.get("stopping") else "running"
             elif self._ai.get("pid"):

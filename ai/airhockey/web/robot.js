@@ -10,11 +10,19 @@
     const aiButton = $("btn-ai");
     const takeupButton = $("btn-takeup");
     const level = $("ai-difficulty");
+    const shotMode = $("ai-shot-mode");
     const film = $("ai-film");
     let status = null;
     let busy = false;           // a request of ours is in flight
     let levelsKey = "";
     let lastPhase = "idle";
+
+    try {
+        const savedShot = localStorage.getItem("airhockey.shotMode");
+        if (savedShot && [...shotMode.options].some((o) => o.value === savedShot)) {
+            shotMode.value = savedShot;
+        }
+    } catch (_) { /* private mode */ }
 
     const LEVEL_NOTES = {
         max: "Full strength.",
@@ -62,17 +70,27 @@
     function showLevelNote() {
         const m = (status?.modes || []).find((x) => x.mode === level.value);
         if (!m) { $("ai-mode-note").textContent = ""; return; }
+        const best = m.default_shot_mode || (m.free_request_share > 0 ? "auto" : "mix");
+        const bestOpt = shotMode.querySelector('option[value="best"]');
+        if (bestOpt) bestOpt.textContent = `best (${best})`;
         const clipped = m.accel < m.trained_accel
             ? ` Model ${m.model} trained at ${m.trained_accel} m/s² and is limited to ${m.accel} here.` : "";
+        const chosen = shotMode.value === "best" ? best : shotMode.value;
+        const shotWarn = (chosen === "auto" || chosen === "free") && !(m.free_request_share > 0)
+            ? ` Note: ${m.model} was not trained with free requests, so '${chosen}' is out of distribution (prefer 'best' / 'mix').` : "";
         const suffix = m.kind === "version"
             ? " Registered in ai/models.json."
             : " Levels are defined in ai/models.json.";
         // A level may carry its own description in ai/models.json ("note").
         $("ai-mode-note").textContent =
-            `${m.note || LEVEL_NOTES[m.mode] || ""}${clipped}${suffix}`.trim();
+            `${m.note || LEVEL_NOTES[m.mode] || ""}${clipped}${shotWarn}${suffix}`.trim();
     }
     level.addEventListener("change", () => {
         try { localStorage.setItem("airhockey.aiLevel", level.value); } catch (_) { /* private mode */ }
+        showLevelNote();
+    });
+    shotMode.addEventListener("change", () => {
+        try { localStorage.setItem("airhockey.shotMode", shotMode.value); } catch (_) { /* private mode */ }
         showLevelNote();
     });
 
@@ -88,13 +106,15 @@
         aiButton.classList.toggle("active", aiLive);
         aiButton.disabled = busy || takeup.state === "running";
         level.disabled = aiLive;
+        shotMode.disabled = aiLive;
         film.disabled = aiLive;
         if (aiLive) film.checked = !!ai.film;
 
         const aiLabel = ai.difficulty === ai.model ? ai.model : `${ai.difficulty} (${ai.model})`;
+        const shotText = ai.shot_mode ? `, shots: ${ai.shot_mode}` : "";
         let text;
         if (ai.state === "running") {
-            text = `Running ${aiLabel}, up to ${ai.accel} m/s² for ${elapsed(ai.started)}. ` +
+            text = `Running ${aiLabel}, up to ${ai.accel} m/s²${shotText} for ${elapsed(ai.started)}. ` +
                 (ai.film ? "Filming the overhead camera. " : "") +
                 "Stop brakes the mallet, returns it to the centre and switches the drives off.";
         } else if (ai.state === "stopping") {
@@ -102,7 +122,7 @@
         } else if (ai.state === "exited") {
             const how = ai.exit_code === 0 ? "ended normally"
                 : ai.exit_code === null || ai.exit_code === undefined ? "ended" : `ended with an error (exit code ${ai.exit_code})`;
-            text = `Last session (${aiLabel}) ${how}. The drives are off.` +
+            text = `Last session (${aiLabel}${shotText}) ${how}. The drives are off.` +
                 (ai.film ? " The overhead film is in /mnt/x/videos/airhockey/camera-feed." : "");
         } else {
             text = "Not running.";
@@ -274,7 +294,9 @@
         } catch (e) {
             return showError("ai-status", `Not started: ${e.message}.`);
         }
-        await post("/api/robot/ai/start", { confirm: true, difficulty: m.mode, tension_mm: mm, film: film.checked }, "ai-status");
+        await post("/api/robot/ai/start", {
+            confirm: true, difficulty: m.mode, tension_mm: mm, film: film.checked, shot_mode: shotMode.value,
+        }, "ai-status");
     });
 
     takeupButton.addEventListener("click", async () => {

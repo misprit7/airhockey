@@ -251,13 +251,26 @@ def test_ai_can_start_by_registered_version_number(tmp_path, monkeypatch):
     log = []
     s = session(tmp_path, log, master=False)
     seen = []
-    monkeypatch.setattr(s, "_command", lambda d, t, running: seen.append(
-        RobotSession._command(s, d, t, running)) or [sys.executable, "-c", "pass"])
+    monkeypatch.setattr(s, "_command", lambda d, t, running, **kw: seen.append(
+        RobotSession._command(s, d, t, running, **kw)) or [sys.executable, "-c", "pass"])
+    # v4.5.2 trained with free_request_share > 0, so default ('best') selects --shot-type auto.
     s.start_ai("v4.5.2", 1.5)
-    assert seen == [["bash", "ai/bin/play.sh", "--policy", "neural:v4.5.2", "--accel", "100000",
-                     "--tension", "1.5", "--park", "home"]]
+    assert seen[-1] == ["bash", "ai/bin/play.sh", "--policy", "neural:v4.5.2", "--accel", "100000",
+                        "--tension", "1.5", "--shot-type", "auto", "--park", "home"]
     assert wait_for(lambda: s.status()["ai"]["state"] == "exited")
-    assert s.status()["ai"]["model"] == "v4.5.2" and s.status()["ai"]["difficulty"] == "v4.5.2"
+    assert s.status()["ai"]["model"] == "v4.5.2" and s.status()["ai"]["shot_mode"] == "auto"
+    # Explicit override to mix omits --shot-type (run_policy's default); left passes --shot-type left.
+    s.start_ai("v4.5.2", 1.5, shot_mode="mix")
+    assert seen[-1] == ["bash", "ai/bin/play.sh", "--policy", "neural:v4.5.2", "--accel", "100000",
+                        "--tension", "1.5", "--park", "home"]
+    assert wait_for(lambda: s.status()["ai"]["state"] == "exited")
+    assert s.status()["ai"]["shot_mode"] == "mix"
+    s.start_ai("max", 1.5, shot_mode="left")
+    assert seen[-1] == ["bash", "ai/bin/play.sh", "--difficulty", "max", "--tension", "1.5",
+                        "--shot-type", "left", "--park", "home"]
+    assert wait_for(lambda: s.status()["ai"]["state"] == "exited")
+    with pytest.raises(ValueError, match="Unknown shot mode"):
+        s.start_ai("max", 1.5, shot_mode="bogus")
 
 
 def test_master_probe_reads_the_socket_table_without_connecting():
@@ -293,6 +306,8 @@ def test_server_routes_need_the_dialogs_confirmation_and_report_refusals(tmp_pat
     assert reply["ok"] is True and started == [("easy", 2.0, False)]
     asyncio.run(server.robot_ai_start({"confirm": True, "difficulty": "easy", "tension_mm": 2, "film": True}))
     assert started[-1] == ("easy", 2.0, True)
+    asyncio.run(server.robot_ai_start({"confirm": True, "difficulty": "v4.5.2", "tension_mm": 1.5, "shot_mode": "auto"}))
+    assert started[-1] == ("v4.5.2", 1.5, False, "auto")
     status = asyncio.run(server.robot_status())
     assert status["ai"]["state"] == "idle" and [m["mode"] for m in status["modes"]][0] == "max"
     # A browser tab holding the hardware blocks both, with the reason.

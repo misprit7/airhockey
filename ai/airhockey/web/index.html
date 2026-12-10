@@ -80,6 +80,18 @@
                     <span class="lim-name">level</span>
                     <select id="ai-difficulty" aria-label="AI level"></select>
                 </div>
+                <div class="limit-row" title="How the shot route is chosen each possession (run_policy --shot-type). Best picks auto for models trained with free shot selection (like v4.5.2) and mix for models trained on explicit requests only.">
+                    <span class="lim-name">shots</span>
+                    <select id="ai-shot-mode" aria-label="Shot mode">
+                        <option value="best">best</option>
+                        <option value="auto">auto — free choice + variety</option>
+                        <option value="mix">mix — random explicit request</option>
+                        <option value="free">free — network's own choice</option>
+                        <option value="left">left — always left bank</option>
+                        <option value="right">right — always right bank</option>
+                        <option value="straight">straight — always straight</option>
+                    </select>
+                </div>
                 <p id="ai-mode-note" class="panel-note"></p>
                 <label class="limit-row" title="Also saves what the overhead camera sees while it tracks (dark, markers bright; 100 fps) and the tracker's detections, as play_&lt;time&gt;.mov/.times/.blobs in /mnt/x/videos/airhockey/camera-feed. Same as play.sh --film.">
                     <input id="ai-film" type="checkbox"> Film the overhead camera
