@@ -3,6 +3,7 @@
 #include "../bin/cdpr_master.cpp"
 #undef main
 #include <cassert>
+#include <map>
 #include <condition_variable>
 #include <future>
 
@@ -363,6 +364,71 @@ static void test_trim_and_amps_refuse_without_touching_the_teensy() {
     for (int fd : {tcp[0], tcp[1], serial[0], serial[1]}) close(fd);
 }
 
+// ── Standard drive gains ────────────────────────────────────────────────
+struct GainRig {
+    double serial[4] = {11, 12, 13, 14};
+    std::map<int, double> held[4];
+    int writes = 0, stuck_node = -1;
+    GainDrives drives() {
+        return {
+            [this](unsigned n, double &s) { s = serial[n]; return true; },
+            [this](unsigned n, int p, double &v) { v = held[n][p]; return true; },
+            [this](unsigned n, int p, double v) {
+                writes++;
+                if (static_cast<int>(n) != stuck_node) held[n][p] = v;
+                return true;
+            },
+        };
+    }
+};
+
+static void test_standard_gains_are_rewritten_only_where_a_drive_lost_them() {
+    GainSet set, baseline;
+    assert(loadGainSet("drive_config/ki-x0.35-20261118", set));
+    assert(loadGainSet("drive_config/baseline-20261108", baseline));
+    assert(set.value[0][2] == 1163 && baseline.value[0][2] == 3322 && set.value[3][0] == 106985);
+    GainSet missing;
+    assert(!loadGainSet("drive_config/no-such-set", missing));
+
+    // Drives found at the auto-tune: only the integral gain differs, on all four.
+    GainRig rig;
+    for (int n = 0; n < 4; n++) {
+        rig.serial[n] = set.serial[n];
+        for (int g = 0; g < STANDARD_GAIN_COUNT; g++)
+            rig.held[n][STANDARD_GAIN_PARAMS[g]] = baseline.value[n][g];
+    }
+    std::string report;
+    assert(applyGainSet(rig.drives(), set, report) == 4 && rig.writes == 4);
+    assert(report.find("motor 0 KI was 3322, set to 1163") != std::string::npos);
+    for (int n = 0; n < 4; n++)
+        for (int g = 0; g < STANDARD_GAIN_COUNT; g++)
+            assert(rig.held[n][STANDARD_GAIN_PARAMS[g]] == set.value[n][g]);
+    // Asked again, nothing is written.
+    assert(applyGainSet(rig.drives(), set, report) == 0 && rig.writes == 4);
+
+    // A different motor on a node: refused before anything is written.
+    rig.held[0][STANDARD_GAIN_PARAMS[2]] = 3322;
+    rig.serial[2] = 999;
+    assert(applyGainSet(rig.drives(), set, report) == -1 && rig.writes == 4);
+    assert(report.find("motor 2 has serial 999") != std::string::npos);
+    rig.serial[2] = set.serial[2];
+
+    // A drive that does not keep what was written is a failure, not a pass.
+    rig.stuck_node = 0;
+    assert(applyGainSet(rig.drives(), set, report) == -1);
+    assert(report.find("could NOT be set to 1163") != std::string::npos);
+
+    // With no set loaded the master's own check passes without touching a drive.
+    ClearPath disconnected_robot;
+    g_have_gains = false;
+    assert(holdStandardGains(disconnected_robot, report));
+    // With one loaded and no drives to read, enabling is refused.
+    g_gains = set;
+    g_have_gains = true;
+    assert(!holdStandardGains(disconnected_robot, report));
+    g_have_gains = false;
+}
+
 int main() {
     test_trim_forwards_to_the_firmware_and_returns_its_report();
     test_trim_and_amps_refuse_without_touching_the_teensy();
@@ -397,5 +463,6 @@ int main() {
     test_takeup_winds_each_cable_until_its_own_drive_feels_it();
     test_takeup_stops_and_disables();
     test_takeup_command_is_refused_while_running_or_malformed();
+    test_standard_gains_are_rewritten_only_where_a_drive_lost_them();
     printf("test_master_serial: ok\n");
 }

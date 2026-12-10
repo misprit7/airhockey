@@ -27,6 +27,7 @@
 #include "clearpath.h"
 #include "motor_hardware.h"
 #include "serial_lines.h"
+#include "standard_gains.h"
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -228,6 +229,42 @@ static std::string loadContext(double tension_mm) {
         ",\"limit_flags\":" + std::to_string(s.limit_flags) +
         ",\"step_counts\":[" + std::to_string(s.c0) + "," + std::to_string(s.c1) +
         "," + std::to_string(s.c2) + "," + std::to_string(s.c3) + "]}}";
+}
+
+// The gains every drive must hold before it is energized (lib/standard_gains.h:
+// the drives have twice been found back at their ringing auto-tune). Checked
+// at start and before every enable; --gains <dir> picks another saved set,
+// --gains none leaves the drives as they are.
+static const char STANDARD_GAINS_DIR[] = "sw/drive_config/ki-x0.35-20261118";
+static GainSet g_gains;
+static bool g_have_gains = false;
+
+// Caller holds g_robot_mutex and the drives are de-energized. False (with the
+// reason) when the drives could not be made to hold the set: do not enable.
+static bool holdStandardGains(ClearPath &robot, std::string &why) {
+    if (!g_have_gains) return true;
+    const GainDrives drives = {
+        [&robot](unsigned node, double &serial) {
+            const LoadValue v = robot.readLoad(node, LoadField::Serial);
+            serial = v.value;
+            return v.valid;
+        },
+        [&robot](unsigned node, int param, double &value) {
+            return robot.readParameter(node, param, value, nullptr);
+        },
+        [&robot](unsigned node, int param, double value) {
+            return robot.writeParameter(node, param, value, nullptr);
+        },
+    };
+    const int written = applyGainSet(drives, g_gains, why);
+    if (written < 0) {
+        logf("ERROR: standard drive gains: %s\n", why.c_str());
+        return false;
+    }
+    if (written > 0)
+        logf("WARNING: the drives had lost the standard gains; %d value(s) rewritten:\n%s\n",
+             written, why.c_str());
+    return true;
 }
 
 static void faultWatchdog(ClearPath *robot, int teensy_fd) {
@@ -616,6 +653,13 @@ static int handleCommand(const char *line, ClearPath &robot, int client_fd, int 
             snprintf(resp, sizeof(resp), "ERR TAKEUP takes [taut_amps 0.15..1 [max_mm 1..300]]\n");
         } else if (g_motors_enabled) {
             snprintf(resp, sizeof(resp), "ERR disable hardware before taking up slack\n");
+        } else if (![&robot, &resp]() {
+                       std::lock_guard<std::mutex> lock(g_robot_mutex);
+                       std::string why;
+                       if (holdStandardGains(robot, why)) return true;
+                       snprintf(resp, sizeof(resp), "ERR drive gains: %.200s\n", why.c_str());
+                       return false;
+                   }()) {
         } else {
             const TakeupDrives drives = {
                 [&robot]() { return robot.enable(); },
@@ -637,6 +681,14 @@ static int handleCommand(const char *line, ClearPath &robot, int client_fd, int 
             g_fault_node = -1;
         }
         std::lock_guard<std::mutex> lock(g_robot_mutex);
+
+        // 0. The drives must hold the standard gains before they are energized.
+        std::string gains_why;
+        if (!holdStandardGains(robot, gains_why)) {
+            snprintf(resp, sizeof(resp), "ERR drive gains: %.200s\n", gains_why.c_str());
+            write(client_fd, resp, strlen(resp));
+            return 1;
+        }
 
         // 1. Enable sFoundation motors (torque on, no motion commands)
         if (!robot.enable()) {
@@ -1028,6 +1080,7 @@ int main(int argc, char *argv[]) {
 
     int port = DEFAULT_PORT;
     const char *teensy_path = nullptr;
+    std::string gains_dir = STANDARD_GAINS_DIR;
     double load_hz = 10.0;
 
     // One parser for everything. Note the bare-argument case: anything not
@@ -1040,6 +1093,8 @@ int main(int argc, char *argv[]) {
             port = atoi(argv[++i]);
         } else if (!strcmp(a, "--teensy") && i + 1 < argc) {
             teensy_path = argv[++i];
+        } else if (!strcmp(a, "--gains") && i + 1 < argc) {
+            gains_dir = argv[++i];
         } else if (!strcmp(a, "--tension") && i + 1 < argc) {
             g_tension_mm = atof(argv[++i]);
         } else if (!strcmp(a, "--load-hz") && i + 1 < argc) {
@@ -1050,7 +1105,12 @@ int main(int argc, char *argv[]) {
             }
         } else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
             printf("usage: cdpr_master [--teensy /dev/ttyACMx] [--port N]\n"
-                   "                   [--tension MM] [--load-hz HZ]\n\n"
+                   "                   [--tension MM] [--load-hz HZ] [--gains DIR|none]\n\n"
+                   "  --gains DIR   the drive gains (a drive_gains backup directory) the\n"
+                   "                drives must hold; checked at start and before every\n"
+                   "                enable, rewritten when a drive has lost them.\n"
+                   "                Default sw/drive_config/ki-x0.35-20261118; none = leave\n"
+                   "                the drives as they are.\n"
                    "  --tension MM  retract every cable by MM on ENABLE to\n"
                    "                take up slack (default 0, cables loose)\n"
                    "  --load-hz HZ  background motor logging (default 10, 0 off)\n");
@@ -1118,6 +1178,26 @@ int main(int argc, char *argv[]) {
     robot.clearFaults();
 
     robot.reportTorqueLimits();
+
+    if (gains_dir != "none") {
+        if (!loadGainSet(gains_dir, g_gains)) {
+            logf("ERROR: no complete set of drive gains in %s/gains.json "
+                 "(run from the repo root, or pass --gains none)\n", gains_dir.c_str());
+            close(teensy_fd);
+            return 1;
+        }
+        g_have_gains = true;
+        std::string why;
+        std::lock_guard<std::mutex> lock(g_robot_mutex);
+        if (!holdStandardGains(robot, why)) {
+            close(teensy_fd);
+            return 1;
+        }
+        logf("Standard drive gains (%s): %s.\n", gains_dir.c_str(),
+             why.find("already") == 0 || why.find("all four") == 0 ? why.c_str() : "rewritten, see above");
+    } else {
+        logf("WARNING: --gains none: the drives' own gains are used unchecked.\n");
+    }
 
     // ── TCP server ──
 

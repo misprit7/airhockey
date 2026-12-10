@@ -1049,6 +1049,17 @@ python ai/bin/eval_fast_defense.py expert --output logs/fd-human.json \
   and x1.6 on top were marginal. The drives were LEFT at KI x0.2 of baseline
   (665/975/1163/796, KV at default) as a trial the user had not judged;
   `drive_gains restore sw/drive_config/ki-x0.35-20261118 --apply` goes back.
+  STANDARD GAINS AT EVERY START (2026-12-09): on 12-06 and again on 12-09 the
+  drives were found back at the baseline auto-tune days after KI x0.35 had
+  been written and read back (what resets them is not established; possibly
+  switching the motor supply off). `cdpr_master` therefore compares all four
+  drives with `sw/drive_config/ki-x0.35-20261118` when it starts and before
+  every ENABLE / TAKEUP, rewrites KV/KP/KI/KFA where they differ (WARNING in
+  `logs/cdpr_master.log`) and refuses to start or enable if a drive's serial
+  is not the saved one or a write does not hold (`sw/lib/standard_gains.*`,
+  `--gains <backup-dir>` for another set, `--gains none` to skip). To change
+  the standard, change `STANDARD_GAINS_DIR` in `sw/bin/cdpr_master.cpp`; a
+  gain written with `drive_gains` alone is overwritten at the next start.
   The camera pose was recalibrated the same evening (2026-11-18 21:53): the
   table markers had drifted 9-12.5 px (13-18 mm) since October, so every
   table session from some point in that span until then saw the puck that
