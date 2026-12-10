@@ -81,6 +81,9 @@
                     <select id="ai-difficulty" aria-label="AI level"></select>
                 </div>
                 <p id="ai-mode-note" class="panel-note"></p>
+                <label class="limit-row" title="Also saves what the overhead camera sees while it tracks (dark, markers bright; 100 fps) and the tracker's detections, as play_&lt;time&gt;.mov/.times/.blobs in /mnt/x/videos/airhockey/camera-feed. Same as play.sh --film.">
+                    <input id="ai-film" type="checkbox"> Film the overhead camera
+                </label>
                 <button id="btn-ai" class="primary-action">Start AI</button>
                 <div id="ai-status" class="panel-status" role="status"></div>
                 <details id="ai-log-wrap">

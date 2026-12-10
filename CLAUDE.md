@@ -529,8 +529,9 @@ t_us per recorded frame, dropped count on the last line) and `.blobs` (every F
 line). Frames go through a ring to a normal-priority thread and are dropped,
 never waited for. Measured on the camera alone and in `--dry`: 200 Hz kept,
 worst gap 5.01 ms, 0 dropped, also at every frame; one ~20 ms gap when the
-recording starts, before play. Not yet run in a live game. The web UI's Start
-AI button does not film.
+recording starts, before play. Not yet run in a live game. In the web UI it is
+the "Film the overhead camera" checkbox above Start AI (`film` in the body of
+`POST /api/robot/ai/start`).
 
 Exposure/gain matter more than they look. 300 us keeps blur to ~1.5 mm at
 5 m/s, but at 0 dB the puck marker peaks at 96 against a threshold of 90 and

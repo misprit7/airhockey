@@ -136,7 +136,8 @@ async def robot_ai_start(body: dict):
         difficulty, tension = str(body["difficulty"]), float(body.get("tension_mm", 1.5))
     except (KeyError, TypeError, ValueError):
         return {"ok": False, "error": "difficulty and tension_mm are required"}
-    return await asyncio.to_thread(_robot_action, ROBOT.start_ai, difficulty, tension)
+    return await asyncio.to_thread(_robot_action, ROBOT.start_ai, difficulty, tension,
+                                   body.get("film") is True)
 
 
 @app.post("/api/robot/ai/stop")

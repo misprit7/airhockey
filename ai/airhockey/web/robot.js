@@ -10,6 +10,7 @@
     const aiButton = $("btn-ai");
     const takeupButton = $("btn-takeup");
     const level = $("ai-difficulty");
+    const film = $("ai-film");
     let status = null;
     let busy = false;           // a request of ours is in flight
     let levelsKey = "";
@@ -87,18 +88,22 @@
         aiButton.classList.toggle("active", aiLive);
         aiButton.disabled = busy || takeup.state === "running";
         level.disabled = aiLive;
+        film.disabled = aiLive;
+        if (aiLive) film.checked = !!ai.film;
 
         const aiLabel = ai.difficulty === ai.model ? ai.model : `${ai.difficulty} (${ai.model})`;
         let text;
         if (ai.state === "running") {
             text = `Running ${aiLabel}, up to ${ai.accel} m/s² for ${elapsed(ai.started)}. ` +
+                (ai.film ? "Filming the overhead camera. " : "") +
                 "Stop brakes the mallet, returns it to the centre and switches the drives off.";
         } else if (ai.state === "stopping") {
             text = "Stopping: braking, returning to the centre, then switching the drives off…";
         } else if (ai.state === "exited") {
             const how = ai.exit_code === 0 ? "ended normally"
                 : ai.exit_code === null || ai.exit_code === undefined ? "ended" : `ended with an error (exit code ${ai.exit_code})`;
-            text = `Last session (${aiLabel}) ${how}. The drives are off.`;
+            text = `Last session (${aiLabel}) ${how}. The drives are off.` +
+                (ai.film ? " The overhead film is in /mnt/x/videos/airhockey/camera-feed." : "");
         } else {
             text = "Not running.";
         }
@@ -269,7 +274,7 @@
         } catch (e) {
             return showError("ai-status", `Not started: ${e.message}.`);
         }
-        await post("/api/robot/ai/start", { confirm: true, difficulty: m.mode, tension_mm: mm }, "ai-status");
+        await post("/api/robot/ai/start", { confirm: true, difficulty: m.mode, tension_mm: mm, film: film.checked }, "ai-status");
     });
 
     takeupButton.addEventListener("click", async () => {

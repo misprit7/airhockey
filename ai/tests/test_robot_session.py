@@ -290,7 +290,9 @@ def test_server_routes_need_the_dialogs_confirmation_and_report_refusals(tmp_pat
     assert refused["ok"] is False and "not started from this page" in refused["error"]
     assert asyncio.run(server.robot_ai_start({"confirm": True}))["error"] == "difficulty and tension_mm are required"
     reply = asyncio.run(server.robot_ai_start({"confirm": True, "difficulty": "easy", "tension_mm": 2}))
-    assert reply["ok"] is True and started == [("easy", 2.0)]
+    assert reply["ok"] is True and started == [("easy", 2.0, False)]
+    asyncio.run(server.robot_ai_start({"confirm": True, "difficulty": "easy", "tension_mm": 2, "film": True}))
+    assert started[-1] == ("easy", 2.0, True)
     status = asyncio.run(server.robot_status())
     assert status["ai"]["state"] == "idle" and [m["mode"] for m in status["modes"]][0] == "max"
     # A browser tab holding the hardware blocks both, with the reason.
@@ -428,3 +430,9 @@ def test_idle_shutdown_leaves_a_master_started_elsewhere_alone(tmp_path):
     s = RobotSession(root=tmp_path, lost_devices=lambda: [], master_running=lambda: True,
                      master_clients=lambda: 0)
     assert s.shut_down_idle_master(time.time() + 10 * s.MASTER_IDLE_S) is False
+
+
+def test_film_adds_the_launcher_flag_only_when_asked(tmp_path):
+    s = session(tmp_path, [], master=False)
+    assert "--film" not in s._command("easy", 1.5, False)
+    assert s._command("easy", 1.5, False, film=True)[-1] == "--film"

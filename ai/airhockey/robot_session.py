@@ -419,7 +419,8 @@ class RobotSession:
         except (OSError, ValueError):
             return {}
 
-    def _command(self, difficulty: str, tension_mm: float, master_running: bool) -> list[str]:
+    def _command(self, difficulty: str, tension_mm: float, master_running: bool,
+                 film: bool = False) -> list[str]:
         data = models.registry()
         if difficulty in data["difficulty"]:
             cmd = ["bash", "ai/bin/play.sh", "--difficulty", difficulty, "--tension", f"{tension_mm:g}"]
@@ -433,6 +434,9 @@ class RobotSession:
         # half before the drives go off (run_policy --park home), rather than
         # leave the mallet wherever the rally ended.
         cmd += ["--park", "home"]
+        if film:
+            # Also save what the overhead camera sees (play.sh --film).
+            cmd.append("--film")
         return cmd
 
     def ai_running(self) -> bool:
@@ -449,7 +453,7 @@ class RobotSession:
             raise RuntimeError(f"Cannot {what}: Manual control is on in a browser tab and holds the "
                                "robot. Turn it off first.")
 
-    def start_ai(self, difficulty: str, tension_mm: float) -> None:
+    def start_ai(self, difficulty: str, tension_mm: float, film: bool = False) -> None:
         tension_mm = float(tension_mm)
         if not 0 <= tension_mm <= 6:
             raise ValueError("Startup pretension must be between 0 and 6 mm")
@@ -471,7 +475,8 @@ class RobotSession:
                 finally:
                     client.close()
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            command = self._command(difficulty, tension_mm, running)
+            command = (self._command(difficulty, tension_mm, running, film=True) if film
+                       else self._command(difficulty, tension_mm, running))
             if command[:2] == ["bash", "ai/bin/play.sh"]:
                 _refuse_in_tests("run play.sh")
             with open(self.log_path, "w") as log:
@@ -482,7 +487,8 @@ class RobotSession:
                     stderr=subprocess.STDOUT, start_new_session=True)
             self._ai = dict(pid=self._proc.pid, started=time.time(), difficulty=difficulty,
                             model=modes[difficulty]["model"], accel=modes[difficulty]["accel"],
-                            tension_mm=tension_mm, command=command, own_master=not running)
+                            tension_mm=tension_mm, command=command, own_master=not running,
+                            film=bool(film))
             self.state_path.write_text(json.dumps(self._ai))
         self._watch_ai()
 
@@ -550,7 +556,7 @@ class RobotSession:
     def status(self) -> dict:
         with self._lock:
             running = self.ai_running()
-            ai = {k: self._ai.get(k) for k in ("started", "difficulty", "model", "accel", "tension_mm", "own_master")}
+            ai = {k: self._ai.get(k) for k in ("started", "difficulty", "model", "accel", "tension_mm", "own_master", "film")}
             if running:
                 ai["state"] = "stopping" if self._ai.get("stopping") else "running"
             elif self._ai.get("pid"):
