@@ -189,6 +189,26 @@
     "v4.5.2": {
       "run": "v4.5.2", "file": "agent_step_2937585664.pt", "date": "2026-11-26", "accel": 100, "parent": "v4.5.1",
       "summary": "v4.5.1 continued with combined tuned CAPS smoothness, substep peak-accel, jerk, incoming-cap, verified rail mirroring and free-request-share 0.35; file is the 25M Pareto snapshot (50M/80M smoother still but softer head-to-head). In auto mode: 99.2%/98.5% goal share (738-9, 0.070 GA/min, 6 lift goals in 128 games, 72.5-72.8% on target); in random mode: 817-24 with 0.0 s stall. Playability: |accel|>60 duty 1.82% (2.43%), reversals 14.3/min (0.00 >=3 m/s), lunge 20 mm, idle cap 6.0/6.7, load peak 0.73, jerk RMS 845, corners PASS 8/8, level vs v4.4.14 (27-28) and v4.1.2 (14-15). Sim only."
+    },
+    "v4.6.0": {
+      "run": "v4.6.0", "file": "agent.pt", "date": "2026-12-10", "accel": 100, "parent": "v4.5.2",
+      "summary": "v4.5.2 (25M) continued 101M steps with surgical own-possession smoothness exemption (own_motion_scale=0.15, caps_temporal_own_scale=0.15), speed ceiling raised to 9.5 m/s (exp 1.5), and cable compliance widened to [0, 3]. Lifts stiff-sim controlled shot speed from 6.20/7.14 to 6.79/8.07 m/s (11.0% >=8 m/s vs 0.5%), beats elite proxy 318-17 and v4.5.2 H2H (23-22/24-22), but slips slightly vs v4.4.14 (30-37). Intermediate stepping stone; superseded by v4.6.4. Sim only."
+    },
+    "v4.6.1": {
+      "run": "v4.6.1", "file": "agent.pt", "date": "2026-12-10", "accel": 100, "parent": "v4.6.0",
+      "summary": "v4.6.0 continued 125M steps adding open-lane anti-defender aiming (prepared_shot_open_weight=220), inner post margin (0.11 m), verified free-shot mirroring (0.04), and speed ceiling 10.5 m/s. Stiff shot speed 7.35/8.43 m/s (20.9% >=8 m/s, 84-90% clean inside posts, 2 mm noise -48% to 0.0232); proxy auto 330-5 / 332-12 / 339-12; beats v4.4.14 41-20 (auto) and v4.5.2 41-20 (auto) / 43-21 (random); corners PASS 8/8. Incoming cap still saturated (97.9 m/s^2). Superseded by v4.6.4. Sim only."
+    },
+    "v4.6.2": {
+      "run": "v4.6.2", "file": "agent_step_3263954944.pt", "date": "2026-12-10", "accel": 100, "parent": "v4.6.1",
+      "summary": "v4.6.1 continued with higher goal weight (900), far-cap walk-back braking (0.25 s), and pre-squash incoming-cap logit regularization (0.05 @ 65 m/s^2); registered file is its 101M-step Pareto snapshot. Crushes hidden incoming substep spikes (76% -> 9.5%, incoming cap 98 -> 46.5 m/s^2). Fastest stiff-sim random shot speed (7.66/8.72 m/s, 34.4% >=8 m/s; compliant 8.90/10.82 m/s), proxy auto 1,020-31 (349-9 / 333-8 / 338-14), H2H random 39-6 vs v4.1.2, 59-21 vs v4.4.14, 51-19 vs v4.5.2, auto 56-20 vs v4.4.14, 49-20 vs v4.5.2; playability 245-4 (lunge 15/51 mm, 1 lift goal, load 0.76), corners PASS 383/384. Higher reversals (36.3 / 1.97 >=3 m/s/min) and 1 long rest spell (8.5 s in 128 games); superseded for live use by v4.6.4. Sim only."
+    },
+    "v4.6.3": {
+      "run": "v4.6.3", "file": "agent.pt", "date": "2026-12-10", "accel": 100, "parent": "v4.6.2",
+      "summary": "v4.6.2 continued 125M steps with global own_reversal_scale=1.0 (without corner exemption), goal weight 1100, and elite proxy in training. Cut hard reversals -60% (0.91/min), lunge 13/46 mm, hidden incoming spikes 2.26%, and beat v4.5.2 49-13 (auto), but FAILED the corner resting-puck gate (33-45/48 on left_bank) because global reversal penalty discouraged corner scoop reversals. Do not use; kept as the ablation that motivated v4.6.4's corner exemption. Sim only."
+    },
+    "v4.6.4": {
+      "run": "v4.6.4", "file": "agent.pt", "date": "2026-12-10", "accel": 100, "parent": "v4.6.2",
+      "summary": "v4.6.2 (101M) continued 75M steps with corner-exempt own_reversal_scale=0.75, strong resting-puck enforcement (dead_puck_weight=120 @ 1.0 s, reach_edge=0.45), pre-squash incoming-cap regularization (0.04 @ 62 m/s^2), and elite proxy in training. Flagship offense + smoothness model: stiff-sim shot speed 7.57/8.64 m/s (70.9% >=7, 30.4% >=8 m/s vs v4.5.2's 0.5%; compliant 8.76/10.18 m/s), jerk RMS 812 (lower than v4.5.2's 831), 2 mm noise 0.0253 (-43%), hard reversals >=3 m/s cut 8x to 0.25/min, incoming lunge 11/39 mm (calmest ever), incoming cap 43.6 m/s^2 (5.69% hidden spikes vs 76%). Proxy auto (144g): 322-4 table (0 lift goals), 316-8 table_plus, 360-16 elite (7.50 GF/min, 95.7%); H2H beats v4.1.2 45-13, v4.4.14 52-26 / 43-33, v4.5.2 48-25 / 45-21, and v4.6.2 38-28 (auto). Gates: PERFECT 384/384 corners, 0 rest spells >=1 s in 128 games (980-26, longest 0.6 s), stall map 2.0% (0/816 start-beside), rail drill 6.8% untouched (cold L/R 1.0%/0.0%), peak load 0.79. Sim only."
     }
   }
 }

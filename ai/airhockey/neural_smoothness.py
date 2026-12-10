@@ -58,7 +58,24 @@ def temporal_smoothness_mask(observations, dones, *, puck_dv_gate=0.6):
     return mask
 
 
-def temporal_smoothness_loss(net, obs_curr, obs_prev, mu_curr=None, *, detach_prev=True):
+def temporal_smoothness_weights(observations, *, own_scale=1.0, own_puck_speed=2.0):
+    """Per-step weights [T, N] for temporal CAPS smoothing.
+
+    When own_scale < 1.0, relaxes temporal smoothing while the puck is slow on
+    the learner's own half (own possession windup & strike), while keeping full
+    (1.0) smoothing on defense, incoming shots, idle and far-half play.
+    """
+    t_len, n_envs = observations.shape[:2]
+    weights = torch.ones((t_len, n_envs), dtype=observations.dtype, device=observations.device)
+    if own_scale >= 1.0:
+        return weights
+    puck_y = observations[:, :, 1]
+    puck_speed = observations[:, :, 2:4].norm(dim=-1) * 6.0
+    own_slow = (puck_y < 1.0) & (puck_speed < own_puck_speed)
+    return torch.where(own_slow, torch.full_like(weights, float(own_scale)), weights)
+
+
+def temporal_smoothness_loss(net, obs_curr, obs_prev, mu_curr=None, *, detach_prev=True, weights=None):
     """Mean squared difference between squashed actor means on consecutive steps."""
     if len(obs_curr) == 0:
         return obs_curr.new_zeros(())
@@ -69,7 +86,10 @@ def temporal_smoothness_loss(net, obs_curr, obs_prev, mu_curr=None, *, detach_pr
             mu_prev = net.actor(net.trunk(obs_prev))
     else:
         mu_prev = net.actor(net.trunk(obs_prev))
-    return (mu_curr.tanh() - mu_prev.tanh()).square().mean()
+    sq = (mu_curr.tanh() - mu_prev.tanh()).square().mean(dim=-1)
+    if weights is not None:
+        return (sq * weights).mean()
+    return sq.mean()
 
 
 def perturb_observation(obs, *, pos_noise_m=0.002, vel_noise_m_s=0.06, mallet_noise_m=0.002):
@@ -128,6 +148,46 @@ def propagate_episode_success(step_success, dones):
         future_ok = future_ok | step_success[t]
         out[t] = future_ok
     return out
+
+
+def propagate_possession_success(step_success, break_mask, *, max_horizon=50):
+    """Propagate a verified shot success backward within the SAME possession only.
+
+    Unlike episode-wide propagation, stops at `break_mask` (e.g. episode resets
+    or puck leaving own half) and caps lookback to `max_horizon` ticks (50 ticks
+    = 1.0 s at 50 Hz) so long 900 s games mirror ONLY the setup and strike of a
+    verified fast free shot, never earlier unrelated possessions.
+    """
+    t_len, n_envs = step_success.shape
+    out = torch.zeros_like(step_success, dtype=torch.bool)
+    remaining = torch.zeros(n_envs, dtype=torch.int32, device=step_success.device)
+    horizon = int(max_horizon)
+    for t in range(t_len - 1, -1, -1):
+        remaining = torch.where(break_mask[t], torch.zeros_like(remaining), remaining)
+        remaining = torch.where(step_success[t], torch.full_like(remaining, horizon), remaining)
+        out[t] = remaining > 0
+        remaining = (remaining - 1).clamp_min(0)
+    return out
+
+
+def incoming_cap_logit_loss(mu, obs, *, target_cap=65.0, max_accel=100.0, puck_vy_thresh=-2.5):
+    """Direct pre-squash penalty on saturated accel-cap logits during incoming shots.
+
+    Because action[..., 5] maps via cap = (0.05 + 0.95 * ((tanh(mu_5) + 1) / 2)^2) * max_accel,
+    reward-only penalties vanish when mu_5 is deeply saturated (> +2.0). Penalizing
+    relu(mu_5 - target_mu)^2 directly on incoming shots (puck_y < 1.1, puck_vy <= thresh)
+    pulls the cap logit out of saturation without touching offensive strikes.
+    """
+    puck_y = obs[:, 1]
+    puck_vy = obs[:, 3] * 6.0
+    incoming = (puck_y < 1.1) & (puck_vy <= puck_vy_thresh)
+    if not incoming.any():
+        return mu.new_zeros(()), 0
+    frac = min(max((float(target_cap) / float(max_accel) - 0.05) / 0.95, 1e-4), 0.9999)
+    slot = 2.0 * (frac ** 0.5) - 1.0
+    target_mu = float(torch.atanh(torch.tensor(slot)))
+    excess = (mu[incoming, 5] - target_mu).clamp_min(0.0)
+    return excess.square().mean(), int(incoming.sum())
 
 
 def verified_mirror_loss(net, obs, raw_action, *, space="pre-squash", min_count=32):

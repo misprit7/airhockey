@@ -1317,7 +1317,13 @@ def test_recipe_is_v4s_command_continued_with_the_table_options():
                                                                          "incoming_cap_weight", "incoming_cap_threshold",
                                                                          "caps_temporal_weight", "caps_temporal_dv_gate",
                                                                          "caps_spatial_weight", "caps_spatial_noise_mm",
-                                                                         "mirror_verified_weight", "mirror_verified_max_load"}
+                                                                         "mirror_verified_weight", "mirror_verified_max_load",
+                                                                         "own_motion_scale", "own_reversal_scale",
+                                                                         "prepared_shot_speed_max",
+                                                                         "prepared_shot_speed_exponent", "prepared_shot_open_weight",
+                                                                         "prepared_shot_clean_margin", "caps_temporal_own_scale",
+                                                                         "mirror_free_weight", "incoming_cap_logit_weight",
+                                                                         "incoming_cap_logit_target"}
         assert args.body_accel is None and "--body-accel" not in cmd
 
 

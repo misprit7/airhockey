@@ -441,6 +441,27 @@ def build_parser():
                    help="Outcome-verified mirrored self-imitation weight on cold rail-zone steps from episodes that achieved an aimed shot or edge recovery")
     p.add_argument("--mirror-verified-max-load", type=float, default=0.6,
                    help="Only apply verified mirrored self-imitation when max observed motor load is at or below this")
+    # Round 8 (2026-12-10, offense hillclimb & surgical smoothness). All opt-in.
+    p.add_argument("--own-motion-scale", type=float, default=1.0,
+                   help="Multiplier in [0,1] on motion/substep/jerk costs during own-possession strikes (default 1.0)")
+    p.add_argument("--own-reversal-scale", type=float, default=None,
+                   help="Optional separate multiplier on reversal cost during own possession (default: --own-motion-scale)")
+    p.add_argument("--prepared-shot-speed-max", type=float, default=6.0,
+                   help="Speed (m/s) where --game-prepared-shot-weight reaches 1.0 (default 6.0)")
+    p.add_argument("--prepared-shot-speed-exponent", type=float, default=1.0,
+                   help="Exponent on the prepared-shot speed ramp (default 1.0)")
+    p.add_argument("--prepared-shot-open-weight", type=float, default=0.0,
+                   help="Extra reward on prepared aimed shots in full games scaled by lateral clearance from opponent mallet")
+    p.add_argument("--prepared-shot-clean-margin", type=float, default=0.0,
+                   help="Inner goal half-width (m) receiving full prepared-shot credit before tapering near the posts (0 = off)")
+    p.add_argument("--caps-temporal-own-scale", type=float, default=1.0,
+                   help="Relative weight in [0,1] of temporal CAPS smoothing during slow own-half possession (default 1.0)")
+    p.add_argument("--mirror-free-weight", type=float, default=0.0,
+                   help="Left-right verified mirrored self-imitation weight on fast aimed free-request possessions")
+    p.add_argument("--incoming-cap-logit-weight", type=float, default=0.0,
+                   help="Direct pre-squash penalty weight on saturated accel-cap logits during incoming shots")
+    p.add_argument("--incoming-cap-logit-target", type=float, default=65.0,
+                   help="Target accel cap (m/s^2) above which --incoming-cap-logit-weight penalizes incoming cap logits")
     return p
 
 
@@ -614,7 +635,13 @@ def environment_options(args, *, shot_conditioned):
         reach_edge_drill_fraction=getattr(args, 'reach_edge_drill_fraction', 0.0),
         rail_rest_drill_fraction=getattr(args, 'rail_rest_drill_fraction', 0.0),
         defense_motion_scale=getattr(args, 'defense_motion_scale', 1.0),
+        own_motion_scale=getattr(args, 'own_motion_scale', 1.0),
+        own_reversal_scale=getattr(args, 'own_reversal_scale', None),
         incoming_motion_scale=getattr(args, 'incoming_motion_scale', 1.0),
+        prepared_shot_speed_max=getattr(args, 'prepared_shot_speed_max', 6.0),
+        prepared_shot_speed_exponent=getattr(args, 'prepared_shot_speed_exponent', 1.0),
+        prepared_shot_open_weight=getattr(args, 'prepared_shot_open_weight', 0.0),
+        prepared_shot_clean_margin=getattr(args, 'prepared_shot_clean_margin', 0.0),
         substep_accel_effort_weight=getattr(args, 'substep_accel_effort_weight', 0.0),
         substep_accel_effort_threshold=getattr(args, 'substep_accel_effort_threshold', 40.0),
         jerk_weight=getattr(args, 'jerk_weight', 0.0),
@@ -1118,6 +1145,8 @@ def main():
     anchor_slots = torch.zeros(shape, dtype=torch.int8, device=device) if anchored else None
     step_successes = (torch.zeros(shape, dtype=torch.bool, device=device)
                       if getattr(args, "mirror_verified_weight", 0) else None)
+    free_shot_successes = (torch.zeros(shape, dtype=torch.bool, device=device)
+                           if getattr(args, "mirror_free_weight", 0) else None)
     old_logp, values, rewards, next_values = [
         torch.empty(shape, device=device) for _ in range(4)
     ]
@@ -1311,6 +1340,8 @@ def main():
                 anchor_slots[t] = torch.as_tensor(slots, device=device, dtype=torch.int8)
             if step_successes is not None:
                 step_successes[t] = torch.as_tensor(info["step_success"], device=device, dtype=torch.bool)
+            if free_shot_successes is not None:
+                free_shot_successes[t] = torch.as_tensor(info["free_shot_success"], device=device, dtype=torch.bool)
             if "lift_events" in info:
                 lifts += info["lift_events"].sum(), info["opponent_lift_events"].sum()
             own_history.append(obs)
@@ -1438,11 +1469,15 @@ def main():
         mirror_rows = (rail_reference_mask(anchor_zones.flatten()) if getattr(args, "mirror_success_weight", 0) else None)
         mirror_losses, mirror_counts = [], []
         caps_temporal_valid = None
+        caps_temporal_step_weights = None
         caps_temporal_losses, caps_spatial_losses = [], []
         if getattr(args, "caps_temporal_weight", 0):
-            from airhockey.neural_smoothness import temporal_smoothness_mask
+            from airhockey.neural_smoothness import temporal_smoothness_mask, temporal_smoothness_weights
             caps_temporal_valid = temporal_smoothness_mask(
                 observations, dones, puck_dv_gate=args.caps_temporal_dv_gate).flatten()
+            if getattr(args, "caps_temporal_own_scale", 1.0) < 1.0:
+                caps_temporal_step_weights = temporal_smoothness_weights(
+                    observations, own_scale=args.caps_temporal_own_scale).flatten()
         verified_mirror_rows = None
         verified_mirror_losses, verified_mirror_counts = [], []
         if getattr(args, "mirror_verified_weight", 0):
@@ -1450,6 +1485,16 @@ def main():
             ep_ok = propagate_episode_success(step_successes, dones).flatten()
             cold = x[:, 21:29].amax(-1) <= args.mirror_verified_max_load
             verified_mirror_rows = rail_reference_mask(anchor_zones.flatten()) & ep_ok & cold
+        free_mirror_rows = None
+        free_mirror_losses, free_mirror_counts = [], []
+        if getattr(args, "mirror_free_weight", 0) and net.shot_conditioned:
+            from airhockey.neural_smoothness import propagate_possession_success
+            break_mask = dones | (observations[:, :, 1] >= 1.0)
+            poss_ok = propagate_possession_success(free_shot_successes, break_mask, max_horizon=50).flatten()
+            is_free = x[:, -3:].abs().sum(dim=-1) < 0.5
+            cold = x[:, 21:29].amax(-1) <= args.mirror_verified_max_load
+            free_mirror_rows = poss_ok & is_free & (x[:, 1] < 1.0) & cold
+        incoming_cap_logit_losses, incoming_cap_logit_counts = [], []
         for name, anchor in anchors.items():
             # The same anchored samples before and after the update (at most 8192 of them).
             rows = anchor["mask"].nonzero().flatten()
@@ -1545,14 +1590,32 @@ def main():
                             loss = loss + args.mirror_verified_weight * vmir_loss
                             verified_mirror_losses.append(float(vmir_loss.detach()))
                             verified_mirror_counts.append(counted)
+                    if free_mirror_rows is not None:
+                        rows = ids[free_mirror_rows[ids]]
+                        if len(rows):
+                            from airhockey.neural_smoothness import verified_mirror_loss
+                            fmir_loss, counted = verified_mirror_loss(
+                                net, x[rows], ra[rows], space=args.anchor_space)
+                            loss = loss + args.mirror_free_weight * fmir_loss
+                            free_mirror_losses.append(float(fmir_loss.detach()))
+                            free_mirror_counts.append(counted)
                     if caps_temporal_valid is not None:
                         valid = caps_temporal_valid[ids]
                         if valid.any():
                             from airhockey.neural_smoothness import temporal_smoothness_loss
                             rows = ids[valid]
-                            t_loss = temporal_smoothness_loss(net, x[rows], x[rows - args.n_envs], mu_curr=mu[valid])
+                            tw = caps_temporal_step_weights[rows] if caps_temporal_step_weights is not None else None
+                            t_loss = temporal_smoothness_loss(net, x[rows], x[rows - args.n_envs], mu_curr=mu[valid], weights=tw)
                             loss = loss + args.caps_temporal_weight * t_loss
                             caps_temporal_losses.append(float(t_loss.detach()))
+                    if getattr(args, "incoming_cap_logit_weight", 0):
+                        from airhockey.neural_smoothness import incoming_cap_logit_loss
+                        ic_loss, ic_count = incoming_cap_logit_loss(
+                            mu, x[ids], target_cap=args.incoming_cap_logit_target, max_accel=args.accel)
+                        if ic_count:
+                            loss = loss + args.incoming_cap_logit_weight * ic_loss
+                            incoming_cap_logit_losses.append(float(ic_loss.detach()))
+                            incoming_cap_logit_counts.append(ic_count)
                     if getattr(args, "caps_spatial_weight", 0):
                         from airhockey.neural_smoothness import spatial_smoothness_loss
                         nm = args.caps_spatial_noise_mm / 1000.0
@@ -1856,6 +1919,17 @@ def main():
                 verified_share=float(verified_mirror_rows.float().mean()), verified_samples=int(verified_mirror_rows.sum()),
                 samples_imitated=int(np.sum(verified_mirror_counts)), minibatches=len(verified_mirror_counts),
                 loss=float(np.mean(verified_mirror_losses)) if verified_mirror_losses else None)
+        if free_mirror_rows is not None:
+            status["mirror_free"] = dict(
+                weight=args.mirror_free_weight, space=args.anchor_space,
+                verified_share=float(free_mirror_rows.float().mean()), verified_samples=int(free_mirror_rows.sum()),
+                samples_imitated=int(np.sum(free_mirror_counts)), minibatches=len(free_mirror_counts),
+                loss=float(np.mean(free_mirror_losses)) if free_mirror_losses else None)
+        if getattr(args, "incoming_cap_logit_weight", 0):
+            status["incoming_cap_logit"] = dict(
+                weight=args.incoming_cap_logit_weight, target_cap=args.incoming_cap_logit_target,
+                samples=int(np.sum(incoming_cap_logit_counts)),
+                loss=float(np.mean(incoming_cap_logit_losses)) if incoming_cap_logit_losses else None)
         if caps_temporal_valid is not None or getattr(args, "caps_spatial_weight", 0):
             status["caps"] = dict(
                 temporal_weight=args.caps_temporal_weight,

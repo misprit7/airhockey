@@ -6,11 +6,14 @@ import torch
 
 from airhockey.neural_player import NeuralPlayer
 from airhockey.neural_smoothness import (
+    incoming_cap_logit_loss,
     perturb_observation,
     propagate_episode_success,
+    propagate_possession_success,
     spatial_smoothness_loss,
     temporal_smoothness_loss,
     temporal_smoothness_mask,
+    temporal_smoothness_weights,
     verified_mirror_loss,
 )
 from airhockey.neural_training import MOTION_COLUMNS, NeuralTrainingEnv
@@ -111,3 +114,69 @@ def test_substep_jerk_and_incoming_cap_costs_charge_only_when_enabled():
     assert env_on.motion_totals[:, 13].sum() > 0  # substep_accel_effort
     assert env_on.motion_totals[:, 14].sum() > 0  # jerk_effort
     assert env_on.motion_totals[:, 15].sum() > 0  # incoming_cap
+
+
+def test_temporal_smoothness_weights_relaxes_only_own_slow_possession():
+    obs = torch.zeros((3, 2, 45))
+    # Env 0: own half (y=0.5), slow (v=0.6 m/s -> 0.1) -> relaxed to 0.2
+    obs[:, 0, 1] = 0.5
+    obs[:, 0, 3] = 0.1
+    # Env 1: t=0 far half (y=1.5), t=1 own half fast incoming (vy=-4.8 -> -0.8), t=2 own half slow
+    obs[0, 1, 1] = 1.5
+    obs[1, 1, 1] = 0.5
+    obs[1, 1, 3] = -0.8
+    obs[2, 1, 1] = 0.4
+    w = temporal_smoothness_weights(obs, own_scale=0.2)
+    assert torch.allclose(w[:, 0], torch.full((3,), 0.2))
+    assert torch.allclose(w[:, 1], torch.tensor([1.0, 1.0, 0.2]))
+
+
+def test_propagate_possession_success_caps_horizon_and_respects_breaks():
+    ok = torch.zeros((8, 2), dtype=torch.bool)
+    brk = torch.zeros((8, 2), dtype=torch.bool)
+    # Env 0: success at t=6, break at t=4 -> only t=5,6 marked (not t=0..4)
+    brk[4, 0] = True
+    ok[6, 0] = True
+    # Env 1: success at t=6, no break, max_horizon=3 -> only t=4,5,6 marked
+    ok[6, 1] = True
+    out = propagate_possession_success(ok, brk, max_horizon=3)
+    assert out[:, 0].tolist() == [False, False, False, False, False, True, True, False]
+    assert out[:, 1].tolist() == [False, False, False, False, True, True, True, False]
+
+
+def test_incoming_cap_logit_loss_targets_saturated_incoming_caps_only():
+    obs = torch.zeros((4, 45))
+    obs[0, 1], obs[0, 3] = 0.8, -0.8  # incoming (-4.8 m/s), saturated mu5=+2.5 -> penalized
+    obs[1, 1], obs[1, 3] = 0.8, -0.8  # incoming, low mu5=0.0 -> zero penalty
+    obs[2, 1], obs[2, 3] = 0.5, 0.1   # own slow -> ignored
+    obs[3, 1], obs[3, 3] = 1.5, -0.8  # far half -> ignored
+    mu = torch.zeros((4, 6), requires_grad=True)
+    with torch.no_grad():
+        mu[0, 5] = 2.5
+        mu[2, 5] = 3.0
+    loss, count = incoming_cap_logit_loss(mu, obs, target_cap=65.0, max_accel=100.0)
+    assert count == 2 and loss.item() > 0.5
+    loss.backward()
+    assert mu.grad[0, 5].item() > 0 and mu.grad[1, 5].item() == 0 and mu.grad[2, 5].item() == 0
+
+
+def test_own_motion_scale_reduces_cost_only_during_own_possession():
+    base_kw = dict(stage=5, seed=11, accel=100.0, game_fraction=0.5, shot_conditioned=True,
+                   continuous_rallies=True, defense_motion_scale=4.0, incoming_motion_scale=25.0,
+                   substep_accel_effort_weight=50.0, substep_accel_effort_threshold=20.0,
+                   jerk_weight=10.0, jerk_threshold=100.0)
+    env_full = NeuralTrainingEnv(8, **base_kw, own_motion_scale=1.0)
+    env_free = NeuralTrainingEnv(8, **base_kw, own_motion_scale=0.1)
+    env_full.reset(seed=11)
+    env_free.reset(seed=11)
+    # Slow puck on own half -> own_motion_scale=0.1 should pay strictly less motion cost.
+    for e in (env_full, env_free):
+        e.engine.puck_x[:] = 0.5
+        e.engine.puck_y[:] = 0.5
+        e.engine.puck_vx[:] = 0.0
+        e.engine.puck_vy[:] = 0.0
+    act = np.tile(np.array([0.8, 0.2, 0.0, 0.0, -0.8, 1.0], np.float32), (8, 1))
+    _, r_full, _, _, info_full = env_full.step(act)
+    _, r_free, _, _, info_free = env_free.step(act)
+    assert "free_shot_success" in info_free and info_free["free_shot_success"].dtype == bool
+    assert float(r_free.mean()) > float(r_full.mean())

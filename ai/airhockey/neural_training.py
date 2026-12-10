@@ -316,7 +316,13 @@ class NeuralTrainingEnv(ArrivalEnv):
         reach_edge_drill_fraction=0.0,
         rail_rest_drill_fraction=0.0,
         defense_motion_scale=1.0,
+        own_motion_scale=1.0,
+        own_reversal_scale=None,
         incoming_motion_scale=1.0,
+        prepared_shot_speed_max=6.0,
+        prepared_shot_speed_exponent=1.0,
+        prepared_shot_open_weight=0.0,
+        prepared_shot_clean_margin=0.0,
         substep_accel_effort_weight=0.0,
         substep_accel_effort_threshold=40.0,
         jerk_weight=0.0,
@@ -589,9 +595,28 @@ class NeuralTrainingEnv(ArrivalEnv):
         if not np.isfinite(defense_motion_scale) or defense_motion_scale < 1:
             raise ValueError("defense_motion_scale must be finite and at least 1")
         self.defense_motion_scale = defense_motion_scale
+        if not np.isfinite(own_motion_scale) or not 0 <= own_motion_scale <= 1:
+            raise ValueError("own_motion_scale must be finite and in [0,1]")
+        self.own_motion_scale = float(own_motion_scale)
+        if own_reversal_scale is not None and (not np.isfinite(own_reversal_scale) or own_reversal_scale < 0):
+            raise ValueError("own_reversal_scale must be finite and nonnegative")
+        self.own_reversal_scale = None if own_reversal_scale is None else float(own_reversal_scale)
         if not np.isfinite(incoming_motion_scale) or incoming_motion_scale < 1:
             raise ValueError("incoming_motion_scale must be finite and at least 1")
         self.incoming_motion_scale = incoming_motion_scale
+        if not np.isfinite(prepared_shot_speed_max) or prepared_shot_speed_max <= 2.0:
+            raise ValueError("prepared_shot_speed_max must be finite and above 2.0")
+        if not np.isfinite(prepared_shot_speed_exponent) or prepared_shot_speed_exponent <= 0:
+            raise ValueError("prepared_shot_speed_exponent must be finite and positive")
+        if not np.isfinite(prepared_shot_open_weight) or prepared_shot_open_weight < 0:
+            raise ValueError("prepared_shot_open_weight must be finite and nonnegative")
+        if not np.isfinite(prepared_shot_clean_margin) or prepared_shot_clean_margin < 0:
+            raise ValueError("prepared_shot_clean_margin must be finite and nonnegative")
+        self.prepared_shot_speed_max = float(prepared_shot_speed_max)
+        self.prepared_shot_speed_exponent = float(prepared_shot_speed_exponent)
+        self.prepared_shot_open_weight = float(prepared_shot_open_weight)
+        self.prepared_shot_clean_margin = float(prepared_shot_clean_margin)
+        self._step_free_fast_aimed = np.zeros(n_envs, bool)
         for value in (substep_accel_effort_weight, substep_accel_effort_threshold,
                       jerk_weight, jerk_threshold, incoming_cap_weight):
             if not np.isfinite(value) or value < 0:
@@ -1140,8 +1165,20 @@ class NeuralTrainingEnv(ArrivalEnv):
         self.reward_events[side, ids] += shot * reward
         converted = shot & aimed & self.captured[side, ids]
         self.convert_count[side, ids] += converted
-        if self.game_prepared_shot_weight and side == 0:
-            self.prepared_events[ids] += self.game_prepared_shot_weight * converted * np.clip((speed - 2) / 4, 0, 1)
+        if side == 0:
+            self._step_free_fast_aimed[ids] |= shot & aimed & (requested == 0) & (speed >= 5.5)
+        if (self.game_prepared_shot_weight or self.prepared_shot_open_weight) and side == 0:
+            speed_ramp = np.clip((speed - 2.0) / (self.prepared_shot_speed_max - 2.0), 0.0, 1.0) ** self.prepared_shot_speed_exponent
+            clean_scale = 1.0
+            if self.prepared_shot_clean_margin > 0:
+                margin = min(self.prepared_shot_clean_margin, goal_half - 1e-4)
+                post_excess = np.clip((np.abs(crossing - 0.5) - margin) / max(goal_half - margin, 1e-4), 0.0, 1.0)
+                clean_scale = 1.0 - 0.4 * post_excess
+            if self.game_prepared_shot_weight:
+                self.prepared_events[ids] += self.game_prepared_shot_weight * converted * speed_ramp * clean_scale
+            if self.prepared_shot_open_weight:
+                opp_clearance = np.clip((np.abs(crossing - self.engine.paddle_opp_x[ids]) - 0.08) / 0.22, 0.0, 1.0)
+                self.prepared_events[ids] += self.prepared_shot_open_weight * converted * speed_ramp * opp_clearance * clean_scale
         quality = (
             1 - self.conversion_speed_weight
         ) + self.conversion_speed_weight * np.clip(
@@ -2182,6 +2219,7 @@ class NeuralTrainingEnv(ArrivalEnv):
         self.route_events[:] = 0
         self.load_cost[:] = 0
         self.peak_accel[:] = 0
+        self._step_free_fast_aimed[:] = False
         scores, conceded = e.score_agent.copy(), e.score_opponent.copy()
         previous_aimed = self.aimed_count[0].copy()
         previous_edge_recoveries = self.edge_recovery_count[0].copy()
@@ -2438,10 +2476,11 @@ class NeuralTrainingEnv(ArrivalEnv):
         # -- an incoming shot, the puck away, a volley at a moving puck --
         # pays the duty, reversal and effort charges times the scale.
         harder = 1.0
-        if self.defense_motion_scale != 1:
+        own = None
+        if self.defense_motion_scale != 1 or self.own_motion_scale != 1 or self.own_reversal_scale is not None:
             own = ((e.puck_y < self.cfg.height / 2) & (speed < DEFENSE_MOTION_PUCK_SPEED)) | (
                 self.elapsed - self.contact_clock[0] < DEFENSE_MOTION_STRIKE_SECONDS)
-            harder = np.where(own, 1.0, self.defense_motion_scale)
+            harder = np.where(own, self.own_motion_scale, self.defense_motion_scale)
         if self.incoming_motion_scale != 1:
             # The phase the bounce-ins happen in, charged on its own scale:
             # a shot on the learner's half travelling at its goal. On the
@@ -2454,8 +2493,12 @@ class NeuralTrainingEnv(ArrivalEnv):
             incoming = ((e.puck_y < self.cfg.height / 2) & (e.puck_vy <= -INCOMING_SHOT_SPEED)
                         & (self.elapsed - self.contact_clock[0] >= DEFENSE_MOTION_STRIKE_SECONDS))
             harder = np.where(incoming, self.incoming_motion_scale, harder)
+        own_open = own & (anchor_zone != ANCHOR_RAIL) & (self.kind != 0) if own is not None else None
+        reversal_harder = (np.where(own_open, self.own_reversal_scale, harder)
+                           if self.own_reversal_scale is not None and own_open is not None else harder)
         if self.accel_duty_weight or self.reversal_weight or self.far_cap_weight:
-            reward -= (harder * (self.accel_duty_weight * motion[:, 1] + self.reversal_weight * motion[:, 2])
+            reward -= (harder * self.accel_duty_weight * motion[:, 1]
+                       + reversal_harder * self.reversal_weight * motion[:, 2]
                        + self.far_cap_weight * motion[:, 5])
         if (self.guard_weight or self.guard_unresolved_weight or self.accel_effort_weight
                 or self.idle_speed_weight or self.dead_puck_weight):
@@ -2615,6 +2658,7 @@ class NeuralTrainingEnv(ArrivalEnv):
             anchor_zone=anchor_zone,
             step_success=((self.aimed_count[0] > previous_aimed)
                           | (self.edge_recovery_count[0] > previous_edge_recoveries)),
+            free_shot_success=self._step_free_fast_aimed.copy(),
         )
         return (
             obs,
