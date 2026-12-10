@@ -24,23 +24,168 @@
 // Usage:
 //   vision/build/blobtrack --fps 200 --exposure 300 --threshold 90
 //   vision/build/blobtrack --probe        # report achievable rate and exit
+//
+// Recording while tracking (off unless asked for): with BLOBTRACK_RECORD=<path
+// without extension> in the environment, every BLOBTRACK_RECORD_EVERY-th frame
+// (default 2, so 100 fps) is also handed to an ffmpeg child that writes
+// <path>.mov (<path>_2.mov, ... when that exists), tagged with the real rate. <path>.times has one "<seq> <t_us>"
+// line per recorded frame and <path>.blobs every F line, so the picture can be
+// matched to what the tracker saw. The camera serves one program at a time,
+// so this is the only way to film a game from above. The frame is copied into
+// a ring and written by a second thread at normal priority; when that thread
+// falls behind the frame is dropped (counted at the end of .times), never
+// waited for.
 
 #include "Spinnaker.h"
 #include "SpinGenApi/SpinnakerGenApi.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 using namespace Spinnaker;
 using namespace Spinnaker::GenApi;
 
 static volatile sig_atomic_t g_stop = 0;
 static void onStop(int) { g_stop = 1; }
+
+// Frames for the recording go through a single-producer single-consumer ring:
+// the acquisition loop only copies a frame and moves an index.
+struct Recorder {
+    static const unsigned SLOTS = 64;
+    int W = 0, H = 0;
+    std::vector<std::vector<unsigned char> > slot;
+    std::vector<unsigned long> seqs;
+    std::vector<unsigned long long> tus;
+    std::atomic<unsigned> head{0}, tail{0};
+    std::atomic<bool> done{false};
+    unsigned long dropped = 0, written = 0;
+    bool broken = false;
+    int fd = -1;
+    pid_t pid = -1;
+    FILE *times = NULL, *blobs = NULL;
+    std::thread th;
+    bool on = false;
+
+    bool start(const std::string &asked, int w, int h, double rate) {
+        // The tracker can be started more than once in a session; never
+        // overwrite, take <path>_2, _3, ... instead.
+        std::string base = asked;
+        struct stat st;
+        for (int k = 2; stat((base + ".mov").c_str(), &st) == 0; k++) {
+            if (k > 99) return false;
+            base = asked + "_" + std::to_string(k);
+        }
+        const std::string mov = base + ".mov";
+        times = fopen((base + ".times").c_str(), "w");
+        blobs = fopen((base + ".blobs").c_str(), "w");
+        int p[2];
+        if (!times || !blobs || pipe(p) != 0) {
+            fprintf(stderr, "record: cannot write %s.*, not recording\n", base.c_str());
+            return false;
+        }
+        char size[32], fr[32];
+        snprintf(size, sizeof size, "%dx%d", w, h);
+        snprintf(fr, sizeof fr, "%.4f", rate);
+        pid = fork();
+        if (pid == 0) {
+            setsid();                      // Ctrl-C in the terminal must not reach ffmpeg
+            struct sched_param sp = {};
+            sched_setscheduler(0, SCHED_OTHER, &sp);
+            dup2(p[0], 0);
+            close(p[0]);
+            close(p[1]);
+            int lg = open((base + ".ffmpeg.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (lg >= 0) { dup2(lg, 2); dup2(lg, 1); }
+            execlp("ffmpeg", "ffmpeg", "-v", "error", "-n", "-f", "rawvideo", "-pix_fmt", "gray",
+                   "-s", size, "-framerate", fr, "-i", "-", "-pix_fmt", "yuv420p",
+                   "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", "14",
+                   "-tag:v", "hvc1", mov.c_str(), (char *)NULL);
+            _exit(127);
+        }
+        close(p[0]);
+        if (pid < 0) { close(p[1]); return false; }
+        fd = p[1];
+        fcntl(fd, F_SETPIPE_SZ, 1 << 20);
+        W = w; H = h;
+        slot.assign(SLOTS, std::vector<unsigned char>((size_t)w * h));
+        seqs.assign(SLOTS, 0);
+        tus.assign(SLOTS, 0);
+        th = std::thread(&Recorder::run, this);
+        on = true;
+        fprintf(stderr, "record: %s at %s fps\n", mov.c_str(), fr);
+        return true;
+    }
+
+    void push(const unsigned char *img, unsigned long seq, unsigned long long t) {
+        const unsigned h = head.load(std::memory_order_relaxed);
+        const unsigned n = (h + 1) % SLOTS;
+        if (n == tail.load(std::memory_order_acquire)) { dropped++; return; }
+        memcpy(slot[h].data(), img, (size_t)W * H);
+        seqs[h] = seq;
+        tus[h] = t;
+        head.store(n, std::memory_order_release);
+    }
+
+    void run() {
+        sigset_t ss;
+        sigemptyset(&ss);
+        sigaddset(&ss, SIGPIPE);           // a dead ffmpeg is a failed write, not our death
+        sigaddset(&ss, SIGINT);
+        sigaddset(&ss, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &ss, NULL);
+        struct sched_param sp = {};
+        pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp);
+        for (;;) {
+            const unsigned t = tail.load(std::memory_order_relaxed);
+            if (t == head.load(std::memory_order_acquire)) {
+                if (done.load()) break;
+                usleep(500);
+                continue;
+            }
+            const unsigned char *d = slot[t].data();
+            size_t left = (size_t)W * H;
+            while (left && !broken) {
+                const ssize_t k = write(fd, d, left);
+                if (k < 0) { if (errno == EINTR) continue; broken = true; break; }
+                d += k;
+                left -= (size_t)k;
+            }
+            if (!broken) { fprintf(times, "%lu %llu\n", seqs[t], tus[t]); written++; }
+            tail.store((t + 1) % SLOTS, std::memory_order_release);
+        }
+    }
+
+    void stop() {
+        if (!on) return;
+        done.store(true);
+        th.join();
+        close(fd);
+        int status = 0;
+        waitpid(pid, &status, 0);
+        fprintf(times, "# written %lu dropped %lu%s\n", written, dropped,
+                broken ? " ffmpeg-died" : "");
+        fclose(times);
+        fclose(blobs);
+        fprintf(stderr, "record: %lu frames written, %lu dropped%s\n", written, dropped,
+                broken ? ", ffmpeg died (see .ffmpeg.log)" : "");
+        on = false;
+    }
+};
 
 struct Blob {
     double x, y;      // intensity-weighted centre, pixels
@@ -192,6 +337,11 @@ int main(int argc, char **argv) {
         uint64_t t0 = 0, tlast = 0;
         double worstMs = 0;
 
+        const char *recBase = getenv("BLOBTRACK_RECORD");
+        const char *recEveryS = getenv("BLOBTRACK_RECORD_EVERY");
+        const int recEvery = recEveryS && atoi(recEveryS) > 0 ? atoi(recEveryS) : 2;
+        Recorder rec;
+
         const unsigned long probeFrames = 400;
         while (!g_stop) {
             ImagePtr img;
@@ -210,6 +360,8 @@ int main(int argc, char **argv) {
                 stack.reserve(8192);
                 fprintf(stderr, "frame %dx%d\n", W, H);
                 if (!probe) { printf("# %d %d\n", W, H); fflush(stdout); }
+                if (recBase && *recBase)
+                    rec.start(recBase, W, H, (rset > 0 ? rset : fps) / recEvery);
             }
             const unsigned char *src = (const unsigned char *)img->GetData();
             const size_t stride = img->GetStride();
@@ -229,6 +381,15 @@ int main(int argc, char **argv) {
             }
             tlast = ts;
             (void)tick0;
+
+            if (rec.on) {
+                const unsigned long long tu = (unsigned long long)((ts - t0) / 1000);
+                if (seq % (unsigned long)recEvery == 0) rec.push(buf.data(), seq, tu);
+                fprintf(rec.blobs, "F %lu %llu %zu", seq, tu, blobs.size());
+                for (size_t i = 0; i < blobs.size(); i++)
+                    fprintf(rec.blobs, " %.2f %.2f %d", blobs[i].x, blobs[i].y, blobs[i].area);
+                fputc('\n', rec.blobs);
+            }
 
             if (!probe) {
                 printf("F %lu %llu %zu", seq,
@@ -255,6 +416,7 @@ int main(int argc, char **argv) {
                         blobs[i].x, blobs[i].y, blobs[i].area);
         }
 
+        rec.stop();
         cam->EndAcquisition();
         cam->DeInit();
     } catch (Spinnaker::Exception &e) {

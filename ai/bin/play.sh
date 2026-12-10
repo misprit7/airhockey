@@ -17,7 +17,11 @@
 # --difficulty <mode>, --dry, --use-running-master (do not start or stop
 # cdpr_master; use the one already listening),
 # --tension <mm> (cdpr_master's startup pretension; default 0 = slack, which
-# is what the tracking test validated). Everything else goes to
+# is what the tracking test validated), --film (also save what the overhead
+# camera sees while it tracks: 100 fps video plus the blobs of every frame, as
+# play_<stamp>.mov/.times/.blobs in $FILM_DIR, default
+# /mnt/x/videos/airhockey/camera-feed; see vision/bin/blobtrack.cpp).
+# Everything else goes to
 # ai/bin/run_policy.py, whose defaults reproduce training (6 planner
 # iterations, the run's horizon, shot requests drawn per possession, the sim
 # body's caps, 50 Hz); it prints a sim/real alignment block and marks every
@@ -46,6 +50,7 @@ ARGS=()
 CPUS=""
 RT=1
 OWN_MASTER=1
+FILM=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry) LIVE=0; shift ;;
@@ -61,9 +66,16 @@ while [ $# -gt 0 ]; do
         --cpus=*) CPUS=${1#--cpus=}; shift ;;
         --no-realtime) RT=0; shift ;;
         --use-running-master) OWN_MASTER=0; shift ;;
+        --film) FILM=1; shift ;;
         *) ARGS+=("$1"); shift ;;
     esac
 done
+if [ "$FILM" = 1 ]; then
+    FILM_DIR=${FILM_DIR:-/mnt/x/videos/airhockey/camera-feed}
+    mkdir -p "$FILM_DIR" || exit 1
+    export BLOBTRACK_RECORD="$FILM_DIR/play_$(date +%Y%m%d_%H%M%S)"
+    echo "filming the overhead camera to $BLOBTRACK_RECORD.mov"
+fi
 # A difficulty mode names its model and accel limit in ai/models.json; the
 # limit goes to run_policy as --accel (mm/s^2), ahead of anything typed.
 if [ -n "$DIFFICULTY" ]; then

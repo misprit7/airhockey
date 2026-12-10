@@ -520,6 +520,18 @@ puck, because that is a calibration question and calibration lives in Python.
 Measured: 200 Hz at full 1440x1080, zero incomplete frames, worst inter-frame
 gap 5.00 ms. Camera caps at 226 Hz.
 
+FILMING A GAME FROM ABOVE (2026-12-09): the camera serves one program, so the
+tracker saves the frames itself. `bash ai/bin/play.sh --film ...` sets
+`BLOBTRACK_RECORD`, and blobtrack then also writes every second frame (100 fps,
+`BLOBTRACK_RECORD_EVERY`) through an ffmpeg child to
+`/mnt/x/videos/airhockey/camera-feed/play_<stamp>.mov`, with `.times` (seq and
+t_us per recorded frame, dropped count on the last line) and `.blobs` (every F
+line). Frames go through a ring to a normal-priority thread and are dropped,
+never waited for. Measured on the camera alone and in `--dry`: 200 Hz kept,
+worst gap 5.01 ms, 0 dropped, also at every frame; one ~20 ms gap when the
+recording starts, before play. Not yet run in a live game. The web UI's Start
+AI button does not film.
+
 Exposure/gain matter more than they look. 300 us keeps blur to ~1.5 mm at
 5 m/s, but at 0 dB the puck marker peaks at 96 against a threshold of 90 and
 was detected in 11% of frames. 12 dB of gain saturates it and the background

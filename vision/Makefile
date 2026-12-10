@@ -4,7 +4,7 @@ SPIN := /opt/spinnaker
 
 CXX := g++
 CXXFLAGS := -std=c++14 -O2 -Wall -I$(SPIN)/include
-LDFLAGS := -L$(SPIN)/lib -lSpinnaker -Wl,-rpath=$(SPIN)/lib
+LDFLAGS := -L$(SPIN)/lib -lSpinnaker -Wl,-rpath=$(SPIN)/lib -pthread
 
 BUILD_DIR := build
 
