@@ -244,6 +244,7 @@ class NeuralTrainingEnv(ArrivalEnv):
         late_command_probability=None,
         mallet_compliance=None,
         goal_posts=None,
+        puck_physics=None,
         # Opt-in table-faithful training (ai/recipes/table-faithful-20261110).
         # People at the far end: this share of full-game slots, a tier and a
         # new person drawn per game (airhockey.training_proxies).
@@ -424,6 +425,7 @@ class NeuralTrainingEnv(ArrivalEnv):
         # human proxy, the scripted kinds) keeps its contact and its eyes.
         for enable, option in ((self.engine.enable_speed_restitution, speed_restitution),
                                (self.engine.enable_mallet_lift, mallet_lift),
+                               (self.engine.enable_puck_physics, puck_physics),
                                (self.base.enable_table_sensing, table_sensing)):
             if option is None or option is False:
                 continue

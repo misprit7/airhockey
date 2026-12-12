@@ -696,7 +696,8 @@ class BatchAirHockeyEnv:
         self._stuck_attended_steps = max(1, int(round(self.STUCK_ATTENDED_S / action_dt)))
 
     def enable_mallet_compliance(self, frequency_hz=(10.0, 26.0), damping=(0.03, 0.15),
-                                 gain=(0.5, 1.5), limit_m: float = 0.03, far_body: bool = False) -> None:
+                                 gain=(0.5, 1.5), limit_m: float = 0.03, delay_s=None,
+                                 far_body: bool = False) -> None:
         """The robot's mallet as a mass on elastic cables (2026-11-18).
 
         The motion profile is where the SPOOLS put the mallet; the mallet
@@ -710,7 +711,10 @@ class BatchAirHockeyEnv:
         with a mallet exactly where it believes it is.
 
         Per episode and axis: a natural frequency, a damping ratio and a gain
-        on the forcing (1 = an ideal base-excited mass). The puck meets the
+        on the forcing (1 = an ideal base-excited mass). Optional `delay_s`
+        (low, high) adds a pure servo transport lag between the motion profile
+        and the physical mallet (None = off, leaving earlier profiles and
+        their random streams unchanged). The puck meets the
         TRUE mallet (position and velocity); the policy's own-mallet input
         stays the profile, as on the table, where it is step counts. Agent
         seat only by default: the far side keeps a rigid mallet, and a copy
@@ -722,11 +726,24 @@ class BatchAirHockeyEnv:
         free body (the simulated person) keeps its mallet.
         """
         n = self.n_envs
+        delay_range = None
+        buf_len = 0
+        if delay_s is not None:
+            lo, hi = (float(v) for v in delay_s)
+            if not np.isfinite([lo, hi]).all() or not 0.0 <= lo <= hi <= 0.025:
+                raise ValueError(f"mallet compliance delay_s must be ordered in [0, 0.025]: {delay_s!r}")
+            delay_range = (lo, hi)
+            buf_len = int(np.ceil(hi / self.sub_dt)) + 2
 
         def state():
-            return dict(frequency=tuple(frequency_hz), damping=tuple(damping), gain=tuple(gain),
-                        limit=float(limit_m), w=np.zeros((2, n)), zeta=np.zeros(n), k=np.zeros(n),
-                        e=np.zeros((2, n)), ev=np.zeros((2, n)), pv=np.zeros((2, n)))
+            s = dict(frequency=tuple(frequency_hz), damping=tuple(damping), gain=tuple(gain),
+                     limit=float(limit_m), w=np.zeros((2, n)), zeta=np.zeros(n), k=np.zeros(n),
+                     e=np.zeros((2, n)), ev=np.zeros((2, n)), pv=np.zeros((2, n)),
+                     delay_range=delay_range)
+            if delay_range is not None:
+                s.update(delay=np.zeros(n), hist=np.zeros((buf_len, 2, n)),
+                         hist_idx=0, cols=np.arange(n))
+            return s
         self._compliance = state()
         self._draw_compliance(np.arange(n))
         self._compliance_far = state() if far_body else None
@@ -735,9 +752,14 @@ class BatchAirHockeyEnv:
 
     def _draw_compliance(self, idx, far: bool = False) -> None:
         c, dyn = (self._compliance_far, self._opp_dyn) if far else (self._compliance, self._agent_dyn)
-        idx = np.asarray(idx)
-        if idx.dtype == bool:           # resets hand a mask, enabling hands indices
-            idx = np.flatnonzero(idx)
+        if isinstance(idx, slice):
+            idx = np.arange(self.n_envs)[idx]
+        else:
+            idx = np.asarray(idx)
+            if idx.ndim == 0 and isinstance(idx.item(), slice):
+                idx = np.arange(self.n_envs)[idx.item()]
+            elif idx.dtype == bool:     # resets hand a mask, enabling hands indices
+                idx = np.flatnonzero(idx)
         m = len(idx)
         c["w"][:, idx] = 2.0 * np.pi * self._rng.uniform(*c["frequency"], size=(2, m))
         c["zeta"][idx] = self._rng.uniform(*c["damping"], size=m)
@@ -746,6 +768,10 @@ class BatchAirHockeyEnv:
         c["ev"][:, idx] = 0.0
         c["pv"][0, idx] = dyn["vx"][idx]
         c["pv"][1, idx] = dyn["vy"][idx]
+        if c["delay_range"] is not None:
+            c["delay"][idx] = self._rng.uniform(*c["delay_range"], size=m)
+            c["hist"][:, 0, idx] = dyn["x"][idx]
+            c["hist"][:, 1, idx] = dyn["y"][idx]
 
     def _comply(self, x, y, dt, far: bool = False):
         """Profile position -> where the mallet really is this substep."""
@@ -756,7 +782,23 @@ class BatchAirHockeyEnv:
         c["ev"] += (-2.0 * c["zeta"] * c["w"] * c["ev"] - c["w"] ** 2 * c["e"] - c["k"] * accel) * dt
         c["e"] += c["ev"] * dt
         np.clip(c["e"], -c["limit"], c["limit"], out=c["e"])
-        return x + c["e"][0], y + c["e"][1]
+        ox, oy = x + c["e"][0], y + c["e"][1]
+        if c["delay_range"] is not None:
+            h = c["hist"]
+            L = h.shape[0]
+            w = c["hist_idx"]
+            h[w, 0] = ox
+            h[w, 1] = oy
+            lag = c["delay"] / dt
+            k0 = np.floor(lag).astype(np.intp)
+            alpha = lag - k0
+            i0 = (w - k0) % L
+            i1 = (w - k0 - 1) % L
+            cols = c["cols"]
+            ox = (1.0 - alpha) * h[i0, 0, cols] + alpha * h[i1, 0, cols]
+            oy = (1.0 - alpha) * h[i0, 1, cols] + alpha * h[i1, 1, cols]
+            c["hist_idx"] = (w + 1) % L
+        return ox, oy
 
     def _own_xy(self):
         """The agent's OWN mallet as its controller knows it: the profile's

@@ -663,3 +663,189 @@ def test_posts_are_a_part_of_one_profile_only():
         assert "goal_posts" not in table_fidelity(name)
     assert NeuralTrainingEnv(4, stage=5, **table_fidelity("table-20261119-posts")).engine.goal_posts is True
     assert NeuralTrainingEnv(4, stage=5).engine.goal_posts is False
+
+
+# ── new livelier 40 g puck profile (table-20261211-posts) ───────────────
+
+def test_existing_quieter_puck_profiles_and_table_defaults_are_unchanged():
+    from airhockey.physics import TableConfig
+    from airhockey.table_fidelity import DEFAULT_PROFILE
+
+    cfg = TableConfig()
+    assert cfg.puck_mass == 0.015
+    assert cfg.PUCK_DRAG_B == 3.48e-2
+    assert cfg.wall_restitution == 0.785
+    assert cfg.wall_tangential == 0.90
+    assert cfg.end_wall_tangential == 0.66
+    assert DEFAULT_PROFILE == "table-20261029"
+
+    p1029 = {
+        "speed_restitution": True,
+        "paddle_tangential_range": (0.70, 0.90),
+        "mallet_lift": True,
+        "table_sensing": True,
+        "command_delay_range": (0.009, 0.019),
+        "late_command_probability": (0.001, 0.028),
+    }
+    p1118 = dict(p1029, mallet_compliance=True)
+    p1119 = dict(p1029, mallet_compliance={
+        "gain": (1.0, 3.5), "frequency_hz": (8.0, 26.0), "damping": (0.02, 0.15)})
+    p1119_posts = dict(p1119, goal_posts=True)
+
+    assert table_fidelity("table-20261029") == p1029
+    assert table_fidelity("table-20261118") == p1118
+    assert table_fidelity("table-20261119") == p1119
+    assert table_fidelity("table-20261119-posts") == p1119_posts
+
+
+def test_puck_physics_overrides_nominal_and_randomized_and_validates():
+    nom = BatchPhysicsEngine(16, domain_randomize=False)
+    nom.enable_puck_physics(
+        drag_b_range=(0.011, 0.019),
+        wall_restitution_range=(0.77, 0.89),
+        wall_tangential_range=(0.86, 0.98),
+        puck_mass_range=(0.036, 0.044),
+        paddle_mass=0.240,
+    )
+    nom.reset(np.random.default_rng(0))
+    assert np.allclose(nom.drag_b, 0.015)
+    assert np.allclose(nom.wall_restitution, 0.83)
+    assert np.allclose(nom.wall_tangential, 0.92)
+    assert np.allclose(nom.puck_mass, 0.040)
+    assert nom.paddle_mass == pytest.approx(0.240)
+
+    dr = BatchPhysicsEngine(512, domain_randomize=True)
+    dr.enable_puck_physics(
+        drag_b_range=(0.011, 0.019),
+        wall_restitution_range=(0.77, 0.89),
+        wall_tangential_range=(0.86, 0.98),
+        puck_mass_range=(0.036, 0.044),
+        paddle_mass=0.240,
+    )
+    dr.reset(np.random.default_rng(1))
+    assert 0.011 <= dr.drag_b.min() and dr.drag_b.max() <= 0.019 and dr.drag_b.std() > 0.001
+    assert 0.77 <= dr.wall_restitution.min() and dr.wall_restitution.max() <= 0.89
+    assert 0.86 <= dr.wall_tangential.min() and dr.wall_tangential.max() <= 0.98
+    assert 0.036 <= dr.puck_mass.min() and dr.puck_mass.max() <= 0.044
+    # Unspecified end_wall_tangential keeps its historical DR band.
+    assert 0.58 <= dr.end_wall_tangential.min() and dr.end_wall_tangential.max() <= 0.76
+
+    for bad in (dict(drag_b_range=(-0.01, 0.02)), dict(wall_restitution_range=(0.9, 0.8)),
+                dict(wall_tangential_range=(0.8, 1.05)), dict(puck_mass_range=(0.0, 0.04)),
+                dict(paddle_mass=0.0)):
+        with pytest.raises(ValueError):
+            BatchPhysicsEngine(2).enable_puck_physics(**bad)
+
+
+def test_mallet_compliance_servo_delay_lags_true_mallet_behind_profile():
+    # Pure servo delay (gain=0) of 6.25 ms = 2.5 substeps at 400 Hz.
+    env = NeuralTrainingEnv(
+        4, shot_conditioned=True, randomize=False, accel=100.0,
+        mallet_compliance=dict(frequency_hz=(18.0, 18.0), damping=(0.15, 0.15),
+                               gain=(0.0, 0.0), delay_s=(0.00625, 0.00625)),
+    )
+    env.reset(seed=2)
+    b = env.base
+    # Verify history buffer tracks profile with exact 2.5-substep lag.
+    prof_hist = []
+    action = np.zeros((4, 6), np.float32)
+    action[:, 0], action[:, 5] = 0.9, 1.0
+    orig_step = b.engine.step
+
+    def record(dt):
+        prof_hist.append((b._agent_dyn["x"].copy(), b.engine.paddle_agent_x.copy()))
+        orig_step(dt)
+
+    b.engine.step = record
+    for _ in range(8):
+        env.step(action)
+        own_x, _ = b._own_xy()
+        np.testing.assert_array_equal(own_x, b._agent_dyn["x"])
+    # After 4+ substeps, true mallet x equals 0.5*(profile[k-2] + profile[k-3]).
+    for k in range(5, len(prof_hist)):
+        expected = 0.5 * (prof_hist[k - 2][0] + prof_hist[k - 3][0])
+        np.testing.assert_allclose(prof_hist[k][1], expected, atol=1e-12)
+    # Moving mallet lags behind profile.
+    assert np.abs(prof_hist[-1][0] - prof_hist[-1][1]).max() > 0.002
+
+    # Partial reset refills history to the reset pose without touching other slots.
+    mask = np.array([True, False, False, True])
+    before_delay = b._compliance["delay"].copy()
+    b._draw_compliance(mask)
+    np.testing.assert_allclose(b._compliance["hist"][:, 0, [0, 3]],
+                               np.broadcast_to(b._agent_dyn["x"][[0, 3]], (b._compliance["hist"].shape[0], 2)))
+    np.testing.assert_array_equal(b._compliance["delay"][1:3], before_delay[1:3])
+
+    with pytest.raises(ValueError):
+        b.enable_mallet_compliance(delay_s=(0.01, 0.005))
+    with pytest.raises(ValueError):
+        b.enable_mallet_compliance(delay_s=(-0.001, 0.005))
+
+
+def test_profile_20261211_posts_loads_through_env_trainer_and_evaluators():
+    import argparse
+    import importlib.util
+    from pathlib import Path
+    from airhockey.table_fidelity import profile_options
+
+    opts = table_fidelity("table-20261211-posts")
+    json.dumps(opts)
+    assert set(opts) == {
+        "puck_physics", "speed_restitution", "paddle_tangential_range",
+        "mallet_lift", "table_sensing", "command_delay_range",
+        "late_command_probability", "mallet_compliance", "goal_posts",
+    }
+    assert opts["goal_posts"] is True
+    assert opts["puck_physics"]["drag_b_range"] == (0.011, 0.019)
+    assert opts["puck_physics"]["wall_restitution_range"] == (0.77, 0.89)
+    assert opts["puck_physics"]["wall_tangential_range"] == (0.86, 0.98)
+    assert opts["puck_physics"]["puck_mass_range"] == (0.036, 0.044)
+    assert opts["puck_physics"]["paddle_mass"] == 0.240
+    assert opts["mallet_compliance"]["delay_s"] == (0.004, 0.009)
+    assert opts["mallet_compliance"]["gain"] == (0.6, 1.4)
+
+    # Partial part selection via profile_options works cleanly.
+    assert set(profile_options("table-20261211-posts:puck,posts")) == {"puck_physics", "goal_posts"}
+    assert "puck_physics" not in table_fidelity("table-20261211-posts", puck=False)
+
+    # Full rollout through NeuralTrainingEnv stays finite and applies every calibrated band.
+    env, total, keys = _rollout(**profile_options("table-20261211-posts"))
+    assert np.isfinite(total).all()
+    assert {"lift_events", "opponent_lift_events"} <= keys
+    e = env.engine
+    assert e.goal_posts is True
+    assert 0.011 <= e.drag_b.min() and e.drag_b.max() <= 0.019
+    assert 0.77 <= e.wall_restitution.min() and e.wall_restitution.max() <= 0.89
+    assert 0.86 <= e.wall_tangential.min() and e.wall_tangential.max() <= 0.98
+    assert 0.036 <= e.puck_mass.min() and e.puck_mass.max() <= 0.044
+    assert e.paddle_mass == pytest.approx(0.240)
+    assert 0.38 <= e.paddle_e_lo.min() and e.paddle_e_lo.max() <= 0.54
+    assert 0.24 <= e.paddle_e_hi.min() and e.paddle_e_hi.max() <= 0.38
+    assert 0.004 <= env.base._compliance["delay"].min() and env.base._compliance["delay"].max() <= 0.009
+    assert 0.6 <= env.base._compliance["k"].min() and env.base._compliance["k"].max() <= 1.4
+    assert 0.005 <= env.base._command_delay_env.min() and env.base._command_delay_env.max() <= 0.012
+
+    # train_neural_player.sim_profile_options and eval_human_proxy accept the profile cleanly.
+    import sys
+    bin_dir = Path(__file__).resolve().parents[1] / "bin"
+    added = str(bin_dir) not in sys.path
+    if added:
+        sys.path.insert(0, str(bin_dir))
+    try:
+        spec = importlib.util.spec_from_file_location("train_neural_player_test", bin_dir / "train_neural_player.py")
+        train_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(train_mod)
+        parsed = train_mod.sim_profile_options(argparse.Namespace(
+            sim_profile="table-20261211-posts",
+            sim_option=['puck_physics={"drag_b_range": [0.012, 0.018]}'],
+        ))
+        assert parsed["puck_physics"] == {"drag_b_range": [0.012, 0.018]}
+        assert parsed["goal_posts"] is True
+
+        spec_eval = importlib.util.spec_from_file_location("eval_human_proxy_test", bin_dir / "eval_human_proxy.py")
+        eval_mod = importlib.util.module_from_spec(spec_eval)
+        spec_eval.loader.exec_module(eval_mod)
+        assert eval_mod.profile_options("table-20261211-posts") == opts
+    finally:
+        if added:
+            sys.path.remove(str(bin_dir))

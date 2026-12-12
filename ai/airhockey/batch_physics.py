@@ -129,6 +129,15 @@ class BatchPhysicsEngine:
         self.drag_b = np.full(n_envs, cfg.PUCK_DRAG_B)
         self.paddle_restitution = np.full(n_envs, cfg.paddle_restitution)
         self.puck_mass = np.full(n_envs, cfg.puck_mass)
+        self.paddle_mass = float(cfg.paddle_mass)
+        # Opt-in puck & rail physics overrides (airhockey.table_fidelity part
+        # "puck"). None = historical TableConfig defaults and DR ranges,
+        # leaving existing profiles and their random streams unchanged.
+        self.drag_b_range: tuple[float, float] | None = None
+        self.wall_restitution_range: tuple[float, float] | None = None
+        self.wall_tangential_range: tuple[float, float] | None = None
+        self.end_wall_tangential_range: tuple[float, float] | None = None
+        self.puck_mass_range: tuple[float, float] | None = None
         # Paddle contact randomisation. The default range is the historical
         # guess. Table play (636 contacts, 2026-10-02..11) measured normal
         # restitution 0.47-0.59 in the paddle frame and tangential retention
@@ -231,6 +240,41 @@ class BatchPhysicsEngine:
         self.mallet_lift = model
         self.lift_parameters[:] = np.array(model.nominal)[:, None]
 
+    def enable_puck_physics(
+        self,
+        *,
+        drag_b_range: tuple[float, float] | None = None,
+        wall_restitution_range: tuple[float, float] | None = None,
+        wall_tangential_range: tuple[float, float] | None = None,
+        end_wall_tangential_range: tuple[float, float] | None = None,
+        puck_mass_range: tuple[float, float] | None = None,
+        paddle_mass: float | None = None,
+    ) -> None:
+        """Opt into calibrated puck/rail physics ranges (nominal = midpoint). Call before reset()."""
+        for name, value, upper in (
+            ("drag_b_range", drag_b_range, None),
+            ("wall_restitution_range", wall_restitution_range, 1.0),
+            ("wall_tangential_range", wall_tangential_range, 1.0),
+            ("end_wall_tangential_range", end_wall_tangential_range, 1.0),
+            ("puck_mass_range", puck_mass_range, None),
+        ):
+            if value is None:
+                continue
+            lo, hi = (float(v) for v in value)
+            if (not np.isfinite([lo, hi]).all() or lo > hi
+                    or (name == "drag_b_range" and lo < 0)
+                    or (name != "drag_b_range" and lo <= 0)
+                    or (upper is not None and hi > upper)):
+                raise ValueError(f"invalid {name}: {value!r}")
+            setattr(self, name, (lo, hi))
+            attr = name.removesuffix("_range")
+            getattr(self, attr)[:] = 0.5 * (lo + hi)
+        if paddle_mass is not None:
+            pm = float(paddle_mass)
+            if not np.isfinite(pm) or pm <= 0:
+                raise ValueError(f"invalid paddle_mass: {paddle_mass!r}")
+            self.paddle_mass = pm
+
     def reset(
         self,
         rng: np.random.Generator | None = None,
@@ -273,15 +317,32 @@ class BatchPhysicsEngine:
             # paddle e: UNMEASURED, so this stays deliberately wide -- the one
             #           parameter randomisation is genuinely papering over.
             self.puck_friction[idx] = rng.uniform(0.0005, 0.0030, size=n)
-            self.drag_b[idx] = rng.uniform(0.030, 0.040, size=n)
-            self.wall_restitution[idx] = rng.uniform(0.72, 0.86, size=n)
+            if self.drag_b_range is None:
+                self.drag_b[idx] = rng.uniform(0.030, 0.040, size=n)
+            else:
+                self.drag_b[idx] = rng.uniform(*self.drag_b_range, size=n)
+            if self.wall_restitution_range is None:
+                self.wall_restitution[idx] = rng.uniform(0.72, 0.86, size=n)
+            else:
+                self.wall_restitution[idx] = rng.uniform(*self.wall_restitution_range, size=n)
             # One surface-condition draw for both rail pairs preserves seeded
             # initial states across this calibration change.
             rail_draw = rng.random(n)
-            self.wall_tangential[idx] = 0.82 + 0.16 * rail_draw
-            self.end_wall_tangential[idx] = 0.58 + 0.18 * rail_draw
+            if self.wall_tangential_range is None:
+                self.wall_tangential[idx] = 0.82 + 0.16 * rail_draw
+            else:
+                lo, hi = self.wall_tangential_range
+                self.wall_tangential[idx] = lo + (hi - lo) * rail_draw
+            if self.end_wall_tangential_range is None:
+                self.end_wall_tangential[idx] = 0.58 + 0.18 * rail_draw
+            else:
+                lo, hi = self.end_wall_tangential_range
+                self.end_wall_tangential[idx] = lo + (hi - lo) * rail_draw
             self.paddle_restitution[idx] = rng.uniform(*self.paddle_restitution_range, size=n)
-            self.puck_mass[idx] = rng.uniform(0.01, 0.04, size=n)
+            if self.puck_mass_range is None:
+                self.puck_mass[idx] = rng.uniform(0.01, 0.04, size=n)
+            else:
+                self.puck_mass[idx] = rng.uniform(*self.puck_mass_range, size=n)
             if self.paddle_tangential_range is not None:
                 self.paddle_tangential[idx] = rng.uniform(*self.paddle_tangential_range, size=n)
             if self.speed_restitution is not None:
