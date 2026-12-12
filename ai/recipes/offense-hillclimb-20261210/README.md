@@ -147,26 +147,47 @@ All new training hooks are opt-in and training-only (zero deployment overhead):
     - **Stall map (1632 trials)**: **2.0%** untouched (cut 3× from `v4.6.2`'s 5.8%; `start beside 0.0% (0/816)`, `back 0.0%`, `corner 0.0%`, `mid 0.2%`, `rail 4.2%`, `forward 5.3%`).
     - **Rail drill**: **6.8% overall untouched (all-time best!)** — `cold L 1.0%`, `hot L 0.0%`, `cold R 0.0%`, `hot R 26.0%`.
 
-## Summary Comparison Table
+#### Arm 6 (`v4.6.5`) — **FLAGSHIP (`table-20261211-posts`)**: Calibrated 40 g Puck + 240 g Mallet + Crisp Aiming (151M steps, 61.9 min; registered `+100.7M` Pareto snapshot)
+- **Motivation (2026-12-11 live sessions `20261211-222923` & `20261211-223049`, `v4.6.4`)**:
+  - Switching to the livelier 40 g puck + 240 g mallet (`table-20261211-posts`: `drag_b [0.011,0.019]`, `wall_restitution [0.77,0.89]`, `wall_tangential [0.86,0.98]`, `puck_mass [0.036,0.044]`, `paddle_mass 0.240`, `SpeedRestitution 0.38–0.54 → 0.24–0.38`, `mallet_compliance delay_s [0.004,0.009] / gain [0.6,1.4]`) exposed three specific `v4.6.4` weaknesses: (1) right-bank shots pushed outward (`dx = +103.9..+116.2 mm`, `free` clean only `62.8%`, wide misses `15.8%`), (2) drifting-away pucks (`pre_vy > 0.15`) dropped to `60.5%` clean in `free` (`72.8%` in `random`), and (3) `free` was slower than explicit requests (`7.78` vs `8.12 m/s`).
+- **Recipe**: Resumed from `runs/v4.6.4/agent.pt` (`step=3,339,452,416`) on `--sim-profile table-20261211-posts` (with `mallet_compliance far_body=true` for equal self-play ends and `v4.6.4` `mallet_lift`), `--free-request-share 0.60`, `--prepared-shot-open-weight 120`, `--game-prepared-shot-weight 540`, `--prepared-shot-clean-margin 0.11`, `--prepared-shot-speed-max 10.0`, `--prepared-shot-speed-exponent 1.5`, `--game-goal-weight 1000`, `--own-reversal-scale 0.45`, `--mirror-free-weight 0.08`, and `v4.6.4` added to `--opponent-reference`; all `v4.6.4` defense/smoothness/resting-puck settings preserved.
+- **Snapshot comparison on `table-20261211-posts` (apples-to-apples vs `v4.6.4`)**:
 
-| Model | Stiff `random` p50/p90 (`>=8`) | Stiff `free` p50/p90 (`>=8`) | Proxy `auto` (`table` / `t+` / `elite`) | H2H vs `v4.5.2` (`rand` / `auto`) | H2H vs `v4.4.14` (`rand` / `auto`) | Incoming Cap / Hidden Spikes | Lunge p50/p90 | Reversals ≥1.5 / ≥3.0 | Corners / 128g Rest ≥1s / Stall |
+| Model / Snapshot | `free` spd p50/p90 (`<=120` / `cln 148.6` / `mth 189.3` / `wide >250`) | `free` still / drift cln | `random` spd p50/p90 (`<=120` / `cln` / `wide`) | Proxy `auto` 144g (`table` / `t+` / `elite`, lift) | H2H vs `v4.6.4` (`rand` / `auto`) | H2H vs `v4.5.2` / `v4.4.14` / `v4.1.2` (`auto`) | Corners / 64g Rest ≥4s / Stall / Rail |
+|---|---:|---:|---:|---|---|---|---|
+| `v4.6.4` (base) | 7.78/8.99 (`53.5%` / `62.8%` / `73.7%` / `15.8%`) | 74.2% / 60.5% | 8.12/9.28 (`68.4%` / `74.3%` / `11.2%`) | 958–20 (313–3 / 275–6 / 370–11, 2 lift) | 26–16 / 21–23 | 36–11 / 24–13 / 55–10 | — / — / — / 7.8% |
+| `v4.6.5` (`+75.5M`) | 8.61/9.74 (`57.0%` / `74.9%` / `84.4%` / `8.8%`) | 76.5% / 74.5% | 8.47/9.83 (`74.3%` / `82.4%` / `6.1%`) | 1,198–22 (453–3 / 343–4 / 402–15, 4 lift) | 18–14 / 24–17 | 54–10 / 40–15 / 70–10 | 384/384 / **FAIL 1 (6.4s)** / 1.6% / 11.5% |
+| **`v4.6.5` (`+100.7M`, REGISTERED)** | **8.60/9.79 (`85.4%` / `88.6%` / `91.9%` / `4.5%`)** | **89.3% / 88.4%** | **8.62/9.77 (`81.0%` / `86.4%` / `5.0%`)** | **1,103–13 (98.84%: 350–1 / 338–3 / 415–9, 3 lift)** | **22–15 / 24–14** | **34–7 / 40–18 / 69–9** | **384/384 / PASS 0 (1.9s) / 1.7% / 11.7%** |
+| `v4.6.5` (`+151.0M`) | 8.67/9.88 (`77.5%` / `82.3%` / `86.8%` / `9.4%`) | 88.5% / 81.3% | 8.61/9.89 (`83.0%` / `86.5%` / `6.5%`) | 1,188–19 (397–5 / 361–3 / 430–11, 5 lift) | 17–16 / 20–15 | 48–13 / 32–16 / 73–9 | 382/384 / PASS 0 (2.1s) / 3.0% / 20.1% |
+
+- **Why `+100.7M` (`agent_step_3440115712.pt`) is the undisputed Pareto champion**:
+  - **Accuracy breakthrough**: pulls right-bank aim from `+103.9 / +116.2 mm` (`v4.6.4`) straight into the clean slot (`+24.1 / +25.4 mm`, `92.5%` clean in `free`, `89.1%` clean in `random`), slashes `free` wide misses **−72%** (`15.8% → 4.5%`), and lifts drifting-away (`pre_vy > 0.15`) clean accuracy by **+27.9 pp** (`60.5% → 88.4%`) in `free` and **+13.3 pp** (`72.8% → 86.1%`) in `random`!
+  - **Best defense & H2H**: concedes only **13 goals in 144 proxy games** (`0.090 GA/min`, `98.84%` share, `table 350–1`, `table_plus 338–3` with 0 lift goals, `elite 415–9` at `8.65 GF/min`, peak load `0.767`), and beats `v4.6.4` head-to-head in BOTH `random` (**22–15**) and `auto` (**24–14**), plus `v4.5.2` (**29–6 / 34–7**), `v4.4.14` (**25–14 / 40–18**), and `v4.1.2` (**59–9 / 69–9**).
+  - **All safety/smoothness/resting-puck gates PASS**: **PERFECT `384/384` corners** (`48/48` all 8 cells), **0 rest spells `>= 4 s`** in 64 games (`504–12`, longest `1.9 s`), **`1.7%` stall map** (`0/816` start-beside, `0.0%` back/corner, `0.2%` mid), `playability` (`table`, 32g) **281–4** (vs `v4.6.4` `228–3`, idle cap `6.4/7.3`, far-half cap `> 80` `3.2%`, lunge `17/55 mm`, hard reversals `0.59/min`, peak load `0.80` / `0.0 s >= 0.95`), and `sim2real` hidden incoming spikes cut in half to **`1.61%`** (`incoming_cap 42.5 / 53.0 m/s²`, `jerk_rms 899`, `2 mm noise 0.0319`).
+
+## Summary Comparison Table (`table-20261119-posts` historical baseline + `table-20261211-posts` for `v4.6.5`)
+
+| Model | Stiff `random` p50/p90 (`>=8`) | Stiff `free` p50/p90 (`>=8`) | Proxy `auto` (`table` / `t+` / `elite`) | H2H vs `v4.5.2` (`rand` / `auto`) | H2H vs `v4.4.14` (`rand` / `auto`) | Incoming Cap / Hidden Spikes | Lunge p50/p90 | Reversals ≥1.5 / ≥3.0 | Corners / Rest ≥4s / Stall |
 |---|---:|---:|---|---|---|---:|---:|---:|---|
 | **`v4.5.2` (base)** | 6.20 / 7.14 (`0.5%`) | 6.14 / 6.87 (`0.5%`) | 316–6 / 295–12 / 294–18 | 24–21 / 19–20 | 38–24 / 19–22 | 98.3 / 76.0% | 20 / 61 mm | 14.3 / 0.00 | 384/384 / 0 / ~1.5% |
 | `v4.6.0` | 6.79 / 8.07 (`11.0%`) | 6.51 / 7.63 (`3.1%`) | 279–6 / 270–16 / 318–17 | 23–22 / 24–22 | 30–37 / 32–39 | 98.0 / — | — | — | — |
 | `v4.6.1` | 7.35 / 8.43 (`20.9%`) | 7.18 / 8.30 (`19.8%`) | 330–5 / 332–12 / 339–12 | 43–21 / 41–20 | 42–26 / 41–20 | 97.9 / 76.0% | 21 / 67 mm | 38.1 / 0.91 | 382/384 / — / — |
 | `v4.6.2` (101M) | **7.66 / 8.72 (`34.4%`)** | **7.49 / 8.55 (`25.4%`)** | **349–9 / 333–8 / 338–14** | **51–19 / 49–20** | **59–21 / 56–20** | 46.5 / 9.5% | 15 / 51 mm | 36.3 / 1.97 | 383/384 / 1 (8.5s) / 5.8% |
 | `v4.6.3` (ablation) | 7.19 / 8.28 (`18.2%`) | 7.10 / 8.21 (`14.4%`) | 328–6 / 307–5 / 348–16 | 37–24 / 49–13 | 47–25 / 37–28 | **43.3 / 2.26%** | 13 / 46 mm | 31.1 / 0.91 | **FAIL (33/48)** |
-| **`v4.6.4` (FLAGSHIP)** | **7.57 / 8.64 (`30.4%`)** | **7.38 / 8.32 (`21.4%`)** | **322–4 / 316–8 / 360–16** | **48–25 / 45–21** | **52–26 / 43–33** | **43.6 / 5.69%** | **11 / 39 mm** | **29.6 / 0.25** | **384/384 / 0 (0.6s) / 2.0%** |
+| `v4.6.4` (15 g base) | 7.57 / 8.64 (`30.4%`) | 7.38 / 8.32 (`21.4%`) | 322–4 / 316–8 / 360–16 | 48–25 / 45–21 | 52–26 / 43–33 | 43.6 / 5.69% | **11 / 39 mm** | 29.6 / 0.25 | **384/384 / 0 (0.6s) / 2.0%** |
+| **`v4.6.5` (100.7M, 40 g FLAGSHIP)** | **8.62 / 9.77 (`table-20261211-posts`)** | **8.60 / 9.79 (`88.6%` cln)** | **350–1 / 338–3 / 415–9** | **29–6 / 34–7** | **25–14 / 40–18** | **42.5 / 1.61%** | 17 / 55 mm | 42.8 / 0.59 | **384/384 / 0 (1.9s) / 1.7%** |
 
 ## Saved Web UI Replays (`ai/recordings/`, unversioned)
+- `v4.6.5-auto_vs_human-proxy-table-g0.json` (`table` tier, `auto` mode, `table-20261211-posts`)
+- `v4.6.5-auto_vs_human-proxy-table_plus-g0.json` (`table_plus` tier, `auto` mode, `table-20261211-posts`)
+- `v4.6.5-auto_vs_human-proxy-elite-g0.json` (`elite` tier, `auto` mode, `table-20261211-posts`)
 - `v4.6.4-auto_vs_human-proxy-table-g0.json` (`table` tier, `auto` mode, `table-20261119-posts`)
 - `v4.6.4-auto_vs_human-proxy-table_plus-g0.json` (`table_plus` tier, `auto` mode, `table-20261119-posts`)
 - `v4.6.4-auto_vs_human-proxy-elite-g0.json` (`elite` tier, `auto` mode, `table-20261119-posts`)
 
 ## Recommendation
-- Use **`v4.6.4`** (available at the top of the Robot UI version dropdown with `shots: best (auto)` automatically selected, or `--policy neural:v4.6.4 --shot-type auto`) as the next live-table test candidate.
-- Keep physical deployment defaults (`latest = v4.1.2`, `calm = v4.4.14`) unchanged until `v4.6.4` is validated on the real table.
-- Optional speed-focused comparison point on the table: **`v4.6.2`** (slightly faster raw shots in `random` mode, `40–32` vs `v4.6.4` in `random`, `28–38` in `auto`, higher hard reversals and one 8.5 s rest spell in 128 sim games).
+- Use **`v4.6.5`** (`agent_step_3440115712.pt`, available at the top of the Robot UI version dropdown with `shots: best (auto)` automatically selected, or `--policy neural:v4.6.5 --shot-type auto`) as the primary live-table candidate for the 40 g puck + 240 g mallet setup.
+- Keep physical deployment defaults (`latest = v4.1.2`, `calm = v4.4.14`) unchanged until `v4.6.5` is validated on the real table.
 
 
 
