@@ -107,6 +107,12 @@ DEFAULT_ACCEL_MM_S2 = 20000.0
 # fit to two frames and tripling its own error. 1.5 mm is 3 sigma.
 BOUNCE_EPS_MM = 1.5
 
+# Consecutive-segment velocity jump that indicates an impulsive strike or
+# deflection even when neither axis reverses sign (e.g. a slow forward drift
+# snapped forward at 8-9 m/s). Single-frame 200 Hz centroid noise (0.35 mm)
+# produces ~200 mm/s segment-to-segment jitter, well below this threshold.
+STRIKE_JUMP_MM_S = 2500.0
+
 
 # ══ The interface ════════════════════════════════════════════════════════
 
@@ -484,21 +490,22 @@ def reach_time_s(distance_mm: float, max_speed_mm_s: float,
 
 
 def estimate_velocity(samples, window_s: float = 0.06,
-                      bounce_eps_mm: float = BOUNCE_EPS_MM
+                      bounce_eps_mm: float = BOUNCE_EPS_MM,
+                      jump_mm_s: float = STRIKE_JUMP_MM_S,
                       ) -> PuckEstimate | None:
-    """Least-squares slope over the recent history, cut at a bounce.
+    """Least-squares slope over the recent history, cut at a bounce or strike.
 
     Two frames would do arithmetically and be swamped by the 0.35 mm of
-    back-projection noise; a window that spans a bounce would average the
-    incoming and outgoing legs into a velocity the puck never had, and it does
-    so exactly when the goalie most needs the answer. So: take the newest run
-    of samples whose consecutive DISPLACEMENTS agree in sign, inside the
-    window, and fit that.
+    back-projection noise; a window that spans a bounce or a sudden strike
+    would average the pre- and post-contact legs into a velocity the puck never
+    had, and it does so exactly when the goalie most needs the answer. So: take
+    the newest run of samples inside the window whose consecutive DISPLACEMENTS
+    agree in sign and whose consecutive segment VELOCITIES do not jump across a
+    strike (> `jump_mm_s`), and fit that.
 
-    Displacements rather than velocities, so that the reversal test means the
-    same thing whether the caller feeds 5 ms frames or 50 ms ones -- see
-    BOUNCE_EPS_MM. Signs are identical either way (time only ever runs
-    forward); it is the threshold that has to be spacing-free.
+    Displacements rather than velocities for the sign-reversal test, so that it
+    means the same thing whether the caller feeds 5 ms frames or 50 ms ones --
+    see BOUNCE_EPS_MM.
     """
     if not samples:
         return None
@@ -512,16 +519,20 @@ def estimate_velocity(samples, window_s: float = 0.06,
         window = list(samples[:2])
 
     # Walk newest -> oldest, stopping at the first segment that reverses
-    # either component relative to the newest one.
+    # either component relative to the newest one or jumps sharply in velocity
+    # relative to the adjacent newer segment.
     def seg(a, b):
-        if a.t_s <= b.t_s:
+        dt = a.t_s - b.t_s
+        if dt <= 0.0:
             return None
-        return (a.x_mm - b.x_mm, a.y_mm - b.y_mm)
+        dx, dy = a.x_mm - b.x_mm, a.y_mm - b.y_mm
+        return (dx, dy, dx / dt, dy / dt)
 
     first = seg(window[0], window[1])
     if first is None:
         s = samples[0]
         return PuckEstimate(s.x_mm, s.y_mm, 0.0, 0.0, 1)
+    prev_vx, prev_vy = first[2], first[3]
     kept = 2
     for i in range(1, len(window) - 1):
         nxt = seg(window[i], window[i + 1])
@@ -529,10 +540,12 @@ def estimate_velocity(samples, window_s: float = 0.06,
             break
         reversed_axis = any(
             a * b < 0.0 and abs(a) > bounce_eps_mm and abs(b) > bounce_eps_mm
-            for a, b in zip(first, nxt)
+            for a, b in zip(first[:2], nxt[:2])
         )
-        if reversed_axis:
+        cur_vx, cur_vy = nxt[2], nxt[3]
+        if reversed_axis or math.hypot(prev_vx - cur_vx, prev_vy - cur_vy) > jump_mm_s:
             break
+        prev_vx, prev_vy = cur_vx, cur_vy
         kept = i + 2
     fit = window[:kept]
 

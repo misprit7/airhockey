@@ -481,3 +481,88 @@ def test_a_gpu_lost_in_mid_game_carries_on_on_the_cpu(checkpoint):
     np.testing.assert_allclose(np.array(out), reference, atol=1e-9)
     assert sum(flags) == 1 and policy.device == 'cpu' and 'failed in session' in policy.device_reason
 
+
+# ── Defensive emergency accel floor ─────────────────────────────────────
+
+
+def _make_100m_checkpoint(tmp_path):
+    torch.set_num_threads(1)
+    net = NeuralPlayer(width=16, shot_conditioned=True)
+    path = tmp_path / 'agent_step_10.pt'
+    torch.save(dict(model=net.state_dict(), width=16, history=1, shot_conditioned=True), path)
+    (tmp_path / 'run.json').write_text(json.dumps(dict(
+        algorithm='neural_ppo_v1', action_mode='arrival', deployment_ready=False,
+        simulation_only=True, args={'workspace': 'rail30'},
+        physical_limits=dict(speed_m_s=12, acceleration_m_s2=100))))
+    return path
+
+
+def _set_motor_loads(policy, pct):
+    now = time.monotonic()
+    policy.update_motor_load({
+        'motors': [
+            {'node': i,
+             'rms_pct': {'valid': True, 'value': pct, 'end': now},
+             'rms_slow_pct': {'valid': True, 'value': pct, 'end': now}}
+            for i in range(4)
+        ]
+    }, now)
+
+
+def _shot_report(t, px, py, pvx, pvy, mx=0.35, my=0.25):
+    """Build a 200 Hz puck history (newest first) moving at (pvx, pvy) in sim m/s."""
+    dt = 0.005
+    puck = [(*sim_to_table_mm(px - pvx * k * dt, py - pvy * k * dt), t - k * dt)
+            for k in range(6)]
+    return dict(t_s=t, mallet=sim_to_table_mm(mx, my), opponent=None, puck=puck, own_fresh=True)
+
+
+def test_defensive_accel_floor_triggers_and_respects_session_cap(tmp_path):
+    ckpt = _make_100m_checkpoint(tmp_path)
+
+    # Full 100 m/s^2 session: floor lifts a low-accel action to 90 m/s^2.
+    policy = NeuralPolicy(ckpt, 12000, 100000, shot_mode='straight')
+    _set_motor_loads(policy, 30.0)
+    policy.net.act = lambda obs, **kw: np.array([[0.0, -0.5, 0.0, 0.0, -0.5, -0.3]], dtype=np.float32)
+    cmd = policy(_shot_report(1.0, px=0.55, py=0.90, pvx=0.0, pvy=-8.0, mx=0.35))
+    assert 'defensive_accel_floor' in policy.last_flags
+    assert cmd.accel_mm_s2 == pytest.approx(90000.0, rel=1e-3)
+    # Executed action[5] stored in last_action matches the 90 m/s^2 floor slot.
+    expected_slot = 2.0 * ((90.0 / 100.0 - 0.05) / 0.95) ** 0.5 - 1.0
+    assert policy.last_action[5] == pytest.approx(expected_slot, abs=1e-5)
+
+    # Lower difficulty session (40 m/s^2): floor NEVER exceeds self.accel.
+    capped = NeuralPolicy(ckpt, 12000, 40000, shot_mode='straight')
+    _set_motor_loads(capped, 30.0)
+    capped.net.act = lambda obs, **kw: np.array([[0.0, -0.5, 0.0, 0.0, -0.5, -0.8]], dtype=np.float32)
+    cmd_capped = capped(_shot_report(1.0, px=0.55, py=0.90, pvx=0.0, pvy=-8.0, mx=0.35))
+    assert 'defensive_accel_floor' in capped.last_flags
+    assert cmd_capped.accel_mm_s2 == pytest.approx(40000.0, rel=1e-3)
+
+    # Bank shot heading into the goal mouth also triggers the floor.
+    bank = NeuralPolicy(ckpt, 12000, 100000, shot_mode='straight')
+    _set_motor_loads(bank, 30.0)
+    bank.net.act = lambda obs, **kw: np.array([[0.0, -0.5, 0.0, 0.0, -0.5, -0.3]], dtype=np.float32)
+    cmd_bank = bank(_shot_report(1.0, px=0.90, py=1.00, pvx=3.0, pvy=-8.0, mx=0.35))
+    assert 'defensive_accel_floor' in bank.last_flags
+    assert cmd_bank.accel_mm_s2 == pytest.approx(90000.0, rel=1e-3)
+
+
+@pytest.mark.parametrize('case,kwargs,load_pct,a5', [
+    ('slow_shot', dict(px=0.55, py=0.60, pvx=0.0, pvy=-3.0, mx=0.35), 30.0, -0.3),
+    ('eta_too_long', dict(px=0.55, py=1.60, pvx=0.0, pvy=-5.0, mx=0.35), 30.0, -0.3),
+    ('eta_too_short', dict(px=0.55, py=0.10, pvx=0.0, pvy=-8.0, mx=0.35), 30.0, -0.3),
+    ('wide_of_goal', dict(px=0.85, py=0.90, pvx=0.0, pvy=-8.0, mx=0.35), 30.0, -0.3),
+    ('already_lined_up', dict(px=0.55, py=0.90, pvx=0.0, pvy=-8.0, mx=0.53), 30.0, -0.3),
+    ('hot_motors', dict(px=0.55, py=0.90, pvx=0.0, pvy=-8.0, mx=0.35), 80.0, -0.3),
+    ('already_high_accel', dict(px=0.55, py=0.90, pvx=0.0, pvy=-8.0, mx=0.35), 30.0, 0.98),
+])
+def test_defensive_accel_floor_gates(tmp_path, case, kwargs, load_pct, a5):
+    ckpt = _make_100m_checkpoint(tmp_path)
+    policy = NeuralPolicy(ckpt, 12000, 100000, shot_mode='straight')
+    _set_motor_loads(policy, load_pct)
+    policy.net.act = lambda obs, **kw: np.array([[0.0, -0.5, 0.0, 0.0, -0.5, a5]], dtype=np.float32)
+    policy(_shot_report(1.0, **kwargs))
+    assert 'defensive_accel_floor' not in policy.last_flags, f'unexpected trigger for {case}'
+    assert policy.last_action[5] == pytest.approx(a5, abs=1e-5)
+

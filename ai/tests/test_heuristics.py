@@ -301,6 +301,52 @@ def test_estimate_velocity_degenerate_inputs():
     assert frozen.vx_mm_s == pytest.approx(0.0)
 
 
+def test_estimate_velocity_cuts_on_same_sign_strike_acceleration():
+    """A slow forward drift snapped forward at 8-9 m/s does not reverse x
+    (and its pre-strike dy may be under BOUNCE_EPS_MM), so the velocity-jump
+    cut must isolate the post-strike frames immediately."""
+    dt = 0.005
+    # Newest-first 200 Hz history matching a real pro snap-shot:
+    # 3 slow pre-strike frames (+2 mm, +0.8 mm/frame -> ~400, 160 mm/s),
+    # 1 contact-straddling frame (~4200, -1000 mm/s),
+    # 2 full post-strike frames (8600, -2300 mm/s).
+    pts_oldest_first = [
+        (905.7, 628.0, 0.000),
+        (907.7, 628.8, 0.005),
+        (909.7, 629.6, 0.010),
+        (911.7, 630.4, 0.015),
+        (932.7, 625.4, 0.020),   # contact frame: v = (4200, -1000)
+        (975.7, 613.9, 0.025),   # post-strike 1: v = (8600, -2300)
+        (1018.7, 602.4, 0.030),  # post-strike 2: v = (8600, -2300)
+    ]
+    samples = tuple(PuckSample(*p) for p in reversed(pts_oldest_first))
+    est = estimate_velocity(samples, window_s=0.030)
+    assert est.n_samples == 3
+    assert est.vx_mm_s == pytest.approx(8600.0, rel=1e-6)
+    assert est.vy_mm_s == pytest.approx(-2300.0, rel=1e-6)
+
+    # Without the velocity-jump cut, the 30 ms fit averages pre- and post-strike.
+    uncut = estimate_velocity(samples, window_s=0.030, jump_mm_s=float("inf"))
+    assert uncut.vx_mm_s < 5000.0
+
+    # Even 1 frame after contact (1 full post-strike segment), the cut fires.
+    one_frame_after = samples[1:]
+    est1 = estimate_velocity(one_frame_after, window_s=0.030)
+    assert est1.n_samples == 2
+    assert est1.vx_mm_s == pytest.approx(8600.0, rel=1e-6)
+    assert est1.vy_mm_s == pytest.approx(-2300.0, rel=1e-6)
+
+
+def test_strike_jump_cut_does_not_fire_on_200hz_noise():
+    """200 Hz centroid noise (~0.35 mm) must never trip the 2500 mm/s cut."""
+    rng = np.random.default_rng(7)
+    for vx, vy in ((400.0, 150.0), (3500.0, -900.0), (8500.0, -2200.0)):
+        ests = [estimate_velocity(_noisy_line(rng, 0.005, 7, vx, vy), window_s=0.030)
+                for _ in range(200)]
+        cut_rate = np.mean([e.n_samples < 7 for e in ests])
+        assert cut_rate < 0.01, f"cut rate {cut_rate:.1%} on noisy straight line"
+
+
 # ── conversions ──────────────────────────────────────────────────────────
 
 def test_table_mm_sim_round_trip():

@@ -678,6 +678,83 @@ def test_resume_can_restore_caps_without_rate_limit_delay():
     assert (c.speed, c.accel) == (12000, 60000)
 
 
+def test_watchdog_fast_reacquire_on_tracking_loss_vs_goal():
+    # After a mid-game tracking_loss, a stationary/slow puck reacquires in 10 ms.
+    w = rp.PuckWatchdog(0.5)
+    w.observe(0.0, 1000.0, 480.0)
+    assert w.update(0.6) is not None and w.blind and w.reason == "tracking_loss"
+    w.observe(1.000, 1200.0, 480.0)
+    assert w.update(0.0) is None and w.blind
+    w.observe(1.005, 1200.0, 480.0)
+    assert w.update(0.0) is None and w.blind
+    w.observe(1.010, 1200.0, 480.0)
+    assert w.update(0.0) is not None and not w.blind
+
+    # A fast incoming shot (vx > 2000 mm/s, 200 <= x <= 1800) reacquires immediately
+    # once two frames establish velocity (5 ms at 200 Hz, 0 extra wait).
+    assert w.update(0.6) is not None and w.blind and w.reason == "tracking_loss"
+    w.observe(2.000, 1200.0, 480.0)
+    assert w.update(0.0) is None and w.blind
+    w.observe(2.005, 1235.0, 480.0)  # vx = 7000 mm/s toward robot
+    assert w.update(0.0) is not None and not w.blind
+
+    # A puck moving AWAY from the robot does NOT get immediate 0 ms reacquire.
+    assert w.update(0.6) is not None and w.blind and w.reason == "tracking_loss"
+    w.observe(3.000, 1200.0, 480.0)
+    w.observe(3.005, 1165.0, 480.0)  # vx = -7000 mm/s away from robot
+    assert w.update(0.0) is None and w.blind
+    w.observe(3.010, 1130.0, 480.0)
+    assert w.update(0.0) is not None and not w.blind
+
+    # A goal trip still requires the full 100 ms even on a fast incoming track.
+    w_goal = rp.PuckWatchdog(0.5)
+    w_goal.observe(0.0, geom.RAIL_MAX_X + 10.0, 480.0)
+    assert "goal" in w_goal.update(0.0) and w_goal.reason == "goal"
+    for k in range(10):  # 45 ms of fast incoming fixes
+        w_goal.observe(1.0 + k * 0.005, 1000.0 + k * 30.0, 480.0)
+        assert w_goal.update(0.0) is None and w_goal.blind
+    for k in range(10, 22):  # crosses 100 ms at k=20
+        w_goal.observe(1.0 + k * 0.005, 1300.0 + (k - 10) * 10.0, 480.0)
+        if w_goal.update(0.0) is not None:
+            break
+    assert not w_goal.blind
+
+
+def test_idle_return_guards_goal_crease_for_center_blind_spot_loss():
+    assert geom.in_workspace(*rp.CENTER_BLIND_GUARD_TARGET)
+
+    # Center blind-spot tracking_loss -> guards goal crease at (1840, HOME_Y), 2000/8000.
+    r = rp.ReportBuilder()
+    r.add_puck(0.0, 1000.0, 480.0)
+    r.set_controller_mallet(0.5, 1600.0, 400.0, velocity=(0.0, 0.0))
+    idle = rp.PuckIdleReturn()
+    assert idle.update(r, 0.5, reason="tracking_loss") == (1600.0, 400.0)
+    assert idle.center_blind
+    r.set_controller_mallet(1.1, 1600.0, 400.0, velocity=(0.0, 0.0))
+    assert idle.update(r, 1.1, reason="tracking_loss") == (1840.0, geom.HOME_Y)
+    assert idle.returning
+    assert idle.return_caps(rp.Caps()) == (2000.0, 8000.0)
+    assert idle.return_caps(rp.Caps(speed_max=500.0, accel_max=2000.0)) == (500.0, 2000.0)
+
+    # Goal reason stays unchanged (HOME at 500/2000), even if last_puck were near center.
+    idle_goal = rp.PuckIdleReturn()
+    idle_goal.update(r, 0.5, reason="goal")
+    assert not idle_goal.center_blind
+    assert idle_goal.update(r, 1.1, reason="goal") == (geom.HOME_X, geom.HOME_Y)
+    assert idle_goal.return_caps(rp.Caps()) == (500.0, 2000.0)
+
+    # Non-center tracking loss stays unchanged (HOME at 500/2000).
+    r2 = rp.ReportBuilder()
+    r2.add_puck(0.0, 1500.0, 480.0)
+    r2.set_controller_mallet(0.5, 1600.0, 400.0, velocity=(0.0, 0.0))
+    idle_non = rp.PuckIdleReturn()
+    idle_non.update(r2, 0.5, reason="tracking_loss")
+    assert not idle_non.center_blind
+    r2.set_controller_mallet(1.1, 1600.0, 400.0, velocity=(0.0, 0.0))
+    assert idle_non.update(r2, 1.1, reason="tracking_loss") == (geom.HOME_X, geom.HOME_Y)
+    assert idle_non.return_caps(rp.Caps()) == (500.0, 2000.0)
+
+
 # ── --gentle preset ─────────────────────────────────────────────────────
 
 

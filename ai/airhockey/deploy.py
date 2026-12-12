@@ -27,6 +27,7 @@ policy then arrives late rather than wrong.
 """
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
@@ -40,7 +41,7 @@ from airhockey.dynamics import (AGENT_DR_ACCEL_M_S2, AGENT_DR_SPEED_M_S,  # noqa
                                 MAX_ACCEL_M_S2, MAX_SPEED_M_S,
                                 sim_to_table_mm, table_mm_to_sim)
 from airhockey.heuristics import (Command, TrackerReport,  # noqa: E402
-                                  estimate_velocity)
+                                  estimate_velocity, puck_bounds)
 from airhockey.physics import TableConfig  # noqa: E402
 from airhockey.rewards import SHOT_TYPE_NAMES  # noqa: E402
 
@@ -69,6 +70,33 @@ RESYNC_GAP_S = 0.100
 # before calling the policy on a goal and resets it after stable reacquisition.
 GOAL_MOUTH_MARGIN_MM = 30.0     # sideways slack on the mouth
 GOAL_LINE_TOL_MM = 5.0          # the sim scores when the CENTRE crosses the line
+
+
+# Short center blind-spot ballistic coast: when a fast puck disappears briefly
+# into the overhead IR ring's reflection box at table centre, extrapolate its
+# position linearly across the short gap instead of freezing it at the entry
+# edge for 2-3 policy ticks.
+CENTER_BLIND_COAST_AGE_S = (0.010, 0.060)
+CENTER_BLIND_COAST_MIN_SPEED_MM_S = 3000.0
+CENTER_BLIND_COAST_X_MM = (850.0, 1150.0)
+CENTER_BLIND_COAST_Y_MM = (350.0, 610.0)
+
+
+def _coast_center_blind_spot(x_mm: float, y_mm: float,
+                             vx_mm_s: float, vy_mm_s: float,
+                             puck_age_s: float) -> tuple[float, float] | None:
+    """Linearly extrapolate a fast puck through a brief center blind-spot gap."""
+    if not (CENTER_BLIND_COAST_AGE_S[0] - 1e-9 <= puck_age_s <= CENTER_BLIND_COAST_AGE_S[1] + 1e-9):
+        return None
+    if not (CENTER_BLIND_COAST_X_MM[0] <= x_mm <= CENTER_BLIND_COAST_X_MM[1]
+            and CENTER_BLIND_COAST_Y_MM[0] <= y_mm <= CENTER_BLIND_COAST_Y_MM[1]):
+        return None
+    if math.hypot(vx_mm_s, vy_mm_s) <= CENTER_BLIND_COAST_MIN_SPEED_MM_S:
+        return None
+    x_lo, x_hi, y_lo, y_hi = puck_bounds()
+    cx = min(max(x_mm + vx_mm_s * puck_age_s, x_lo), x_hi)
+    cy = min(max(y_mm + vy_mm_s * puck_age_s, y_lo), y_hi)
+    return cx, cy
 
 
 def puck_out_of_play(x_mm: float, y_mm: float) -> bool:
@@ -129,6 +157,7 @@ class ReportEncoder:
         self._own_prev: tuple[float, float] | None = None
         self._opp_prev: tuple[float, float] | None = None
         self._puck_last: tuple[float, float] | None = None
+        self._puck_last_fix: tuple[float, float, float, float, float] | None = None
         self.shot_type = (0 if self.shot_mode == "mix"
                           else SHOT_TYPE_NAMES.index(self.shot_mode))
         self._puck_in_half: bool | None = None
@@ -158,11 +187,29 @@ class ReportEncoder:
         if est is not None and puck_out_of_play(est.x_mm, est.y_mm):
             est = None
             self._puck_last = None          # a scored puck is not "last seen"
+            self._puck_last_fix = None
         if est is not None:
-            px, py = self._to_sim(est.x_mm, est.y_mm)
+            fix_t = rep.puck[0].t_s
+            self._puck_last_fix = (est.x_mm, est.y_mm, est.vx_mm_s, est.vy_mm_s, fix_t)
+            coasted = _coast_center_blind_spot(est.x_mm, est.y_mm,
+                                               est.vx_mm_s, est.vy_mm_s,
+                                               t - fix_t)
+            ex, ey = coasted if coasted is not None else (est.x_mm, est.y_mm)
+            px, py = self._to_sim(ex, ey)
             pvx, pvy = mm_velocity_to_sim(est.vx_mm_s, est.vy_mm_s,
                                           self.width, self.half_h)
             self._puck_last = (px, py)
+        elif self._puck_last_fix is not None:
+            lx, ly, lvx, lvy, lt = self._puck_last_fix
+            coasted = _coast_center_blind_spot(lx, ly, lvx, lvy, t - lt)
+            if coasted is not None:
+                px, py = self._to_sim(*coasted)
+                pvx, pvy = mm_velocity_to_sim(lvx, lvy, self.width, self.half_h)
+                self._puck_last = (px, py)
+            elif self._puck_last is not None:
+                (px, py), (pvx, pvy) = self._puck_last, (0.0, 0.0)
+            else:
+                px, py, pvx, pvy = self.width / 2.0, self.half_h, 0.0, 0.0
         elif self._puck_last is not None:
             (px, py), (pvx, pvy) = self._puck_last, (0.0, 0.0)
         else:

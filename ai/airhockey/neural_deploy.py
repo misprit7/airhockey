@@ -22,10 +22,23 @@ from airhockey.motion import CartState
 from airhockey.motion_guard import guard_command, predict
 from airhockey.neural_coordinates import limit_cap
 from airhockey.neural_observation import neural_features
+from airhockey.rewards import predict_shot
 from airhockey.shot_selector import ROUTE_NAMES, RouteClassifier, ShotSelector
 from airhockey.thermal import MotorThermal
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# Defensive emergency acceleration floor: when a fast, goal-threatening shot is
+# arriving too soon for a low-accel lateral sprint, raise action[5] BEFORE the
+# arrival decoder and motion guard so the planner and safety guard stay
+# consistent while never exceeding the session's accel cap (`self.accel`).
+DEFENSIVE_FLOOR_ACCEL_M_S2 = 90.0
+DEFENSIVE_FLOOR_MIN_PVY_M_S = -4.0
+DEFENSIVE_FLOOR_ETA_MIN_S = 0.02
+DEFENSIVE_FLOOR_ETA_MAX_S = 0.25
+DEFENSIVE_FLOOR_GOAL_HALF_M = 0.24
+DEFENSIVE_FLOOR_MIN_LATERAL_M = 0.05
+DEFENSIVE_FLOOR_MAX_LOAD = 0.78
 
 
 def resolve_neural_checkpoint(name):
@@ -263,6 +276,9 @@ class NeuralPolicy:
         self.routes.reset()
         self.last_shot = None
         self.last_obs = None
+        self._last_puck = None
+        self._last_mallet_x = None
+        self._last_max_load = 1.0
 
     def update_motor_load(self, snapshot, now):
         self.loads.update(snapshot, now)
@@ -387,13 +403,49 @@ class NeuralPolicy:
             self.shot = self.selector.request()
         self.in_half = in_half
         base[:, 18:21] = np.eye(4)[self.shot][1:]
-        obs = neural_features(base, self.last_action[None], self.loads.features(time.monotonic()),
+        loads = self.loads.features(time.monotonic())
+        self._last_puck = (float(base[0, 0]), float(base[0, 1]),
+                           float(base[0, 2]), float(base[0, 3]))
+        self._last_mallet_x = float(base[0, 4])
+        self._last_max_load = float(np.max(loads))
+        obs = neural_features(base, self.last_action[None], loads,
                               np.column_stack((self.cart.ax, self.cart.ay)), self.target,
                               self.command_cap, self.units_accel, self.decoder.low, self.decoder.high,
                               shot_conditioned=self.net.shot_conditioned)
         self.history.append(obs)
         self.last_obs = self.history.for_policy(self.net)[0].copy()
         return self.last_obs
+
+    def _apply_defensive_accel_floor(self, action):
+        """Raise action[5] before arrival decoding on urgent lateral saves."""
+        if self._last_puck is None or self._last_mallet_x is None:
+            return False
+        px, py, pvx, pvy = self._last_puck
+        if pvy >= DEFENSIVE_FLOOR_MIN_PVY_M_S or py <= 0.0:
+            return False
+        if self._last_max_load >= DEFENSIVE_FLOOR_MAX_LOAD:
+            return False
+        width = self.encoder.width
+        height = self.encoder.height
+        x_cross_arr, eta_arr, _, _ = predict_shot(
+            px, height - py, pvx, -pvy, width=width, height=height)
+        x_cross = float(x_cross_arr)
+        eta = float(eta_arr)
+        if not (math.isfinite(x_cross) and math.isfinite(eta)):
+            return False
+        if not (DEFENSIVE_FLOOR_ETA_MIN_S < eta < DEFENSIVE_FLOOR_ETA_MAX_S):
+            return False
+        if abs(x_cross - 0.5 * width) >= DEFENSIVE_FLOOR_GOAL_HALF_M:
+            return False
+        if abs(x_cross - self._last_mallet_x) <= DEFENSIVE_FLOOR_MIN_LATERAL_M:
+            return False
+        floor_accel = min(self.accel, DEFENSIVE_FLOOR_ACCEL_M_S2)
+        frac = min(max((floor_accel / self.units_accel - 0.05) / 0.95, 0.0), 1.0)
+        floor_slot = 2.0 * math.sqrt(frac) - 1.0
+        if float(action[5]) >= floor_slot:
+            return False
+        action[5] = floor_slot
+        return True
 
     def __call__(self, report):
         started = time.perf_counter()
@@ -423,6 +475,8 @@ class NeuralPolicy:
             gpu_lost = True
         if not np.isfinite(obs).all() or not np.isfinite(action).all():
             raise ValueError('nonfinite neural observation/action')
+        action = np.array(action, dtype=np.float32, copy=True)
+        floored = self._apply_defensive_accel_floor(action)
         target, cap = self.decoder.decode(self.cart, limit_cap(action[None], self.units_accel, self.accel),
                                           0.0, self.target, self.command_cap, max_speed=self.speed,
                                           max_accel=self.units_accel, delay_s=self.delay)
@@ -431,6 +485,7 @@ class NeuralPolicy:
             bounds=self.decoder.bounds, max_accel=self.accel, max_speed=self.speed,
             delay=self.delay, action_dt=0.02)
         self.last_flags = ((['arrival_guard'] if changed[0] else []) + (['arrival_guard_unresolved'] if unresolved[0] else [])
+                           + (['defensive_accel_floor'] if floored else [])
                            + (['neural_gpu_lost'] if gpu_lost else []))
         self.last_action = action.copy()
         x, y = sim_to_table_mm(*target[0], self.encoder.width, self.encoder.half_h)

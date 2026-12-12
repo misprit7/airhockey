@@ -241,3 +241,64 @@ def test_a_scored_puck_reads_as_the_sims_post_goal_state():
     # And it does not become the "last seen" fix that a dropout would hold.
     o = enc.encode({"puck": [], "mallet": (geom.HOME_X, geom.HOME_Y), "opponent": None, "t_s": 1.01})
     np.testing.assert_allclose(o[:2], [enc.width / 2.0, enc.half_h])
+
+
+def test_center_blind_spot_ballistic_coast_extrapolates_fast_puck():
+    """A fast puck disappearing briefly inside the center blind box coasts
+    linearly across 10-60 ms instead of freezing at the entry edge."""
+    enc = ReportEncoder()
+    vx, vy = 8000.0, -1000.0
+    x0, y0, t0 = 920.0, 480.0, 1.000
+    hist = [(x0 - vx * k * 0.005, y0 - vy * k * 0.005, t0 - k * 0.005) for k in range(6)]
+    base = lambda t, puck: {"puck": puck, "mallet": (geom.HOME_X, geom.HOME_Y),
+                            "opponent": None, "t_s": t}
+
+    # Fresh fix (age 0) and sub-10 ms gap (age 5 ms): no extrapolation.
+    o0 = enc.encode(base(t0, hist))
+    np.testing.assert_allclose(o0[:2], table_mm_to_sim(x0, y0), atol=1e-6)
+    o_short = enc.encode(base(t0 + 0.005, hist))
+    np.testing.assert_allclose(o_short[:2], table_mm_to_sim(x0, y0), atol=1e-6)
+
+    # 20 ms gap with stale history in rep.puck (as ReportBuilder delivers): coasts.
+    o_coast = enc.encode(base(t0 + 0.020, hist))
+    np.testing.assert_allclose(
+        o_coast[:2], table_mm_to_sim(x0 + vx * 0.020, y0 + vy * 0.020), atol=1e-5)
+    np.testing.assert_allclose(o_coast[2:4], mm_velocity_to_sim(vx, vy), atol=1e-4)
+
+    # Empty rep.puck at 40 ms gap also coasts from the last real fix.
+    o_empty = enc.encode(base(t0 + 0.040, []))
+    np.testing.assert_allclose(
+        o_empty[:2], table_mm_to_sim(x0 + vx * 0.040, y0 + vy * 0.040), atol=1e-5)
+    np.testing.assert_allclose(o_empty[2:4], mm_velocity_to_sim(vx, vy), atol=1e-4)
+
+    # Beyond 60 ms: no longer extrapolates; freezes at last state with zero velocity.
+    o_late = enc.encode(base(t0 + 0.080, []))
+    np.testing.assert_allclose(o_late[:2], o_empty[:2], atol=1e-6)
+    assert o_late[2] == o_late[3] == 0.0
+
+
+def test_center_blind_spot_ballistic_coast_ignores_slow_or_non_center_and_clamps_rails():
+    from airhockey.heuristics import puck_bounds
+    # Slow puck inside center box does not coast.
+    enc_slow = ReportEncoder()
+    vx, vy = 2000.0, 0.0
+    hist_slow = [(950.0 - vx * k * 0.005, 480.0, 1.0 - k * 0.005) for k in range(6)]
+    o_slow = enc_slow.encode({"puck": hist_slow, "mallet": (geom.HOME_X, geom.HOME_Y),
+                              "opponent": None, "t_s": 1.020})
+    np.testing.assert_allclose(o_slow[:2], table_mm_to_sim(950.0, 480.0), atol=1e-6)
+
+    # Fast puck outside center box does not coast.
+    enc_out = ReportEncoder()
+    vx = 8000.0
+    hist_out = [(1400.0 - vx * k * 0.005, 480.0, 1.0 - k * 0.005) for k in range(6)]
+    o_out = enc_out.encode({"puck": hist_out, "mallet": (geom.HOME_X, geom.HOME_Y),
+                            "opponent": None, "t_s": 1.020})
+    np.testing.assert_allclose(o_out[:2], table_mm_to_sim(1400.0, 480.0), atol=1e-6)
+
+    # Extreme lateral velocity clamps cleanly inside table rails.
+    enc_clamp = ReportEncoder()
+    hist_clamp = [(1000.0, 500.0 - 15000.0 * k * 0.005, 1.0 - k * 0.005) for k in range(6)]
+    o_clamp = enc_clamp.encode({"puck": hist_clamp, "mallet": (geom.HOME_X, geom.HOME_Y),
+                                "opponent": None, "t_s": 1.060})
+    _, _, _, y_hi = puck_bounds()
+    np.testing.assert_allclose(o_clamp[:2], table_mm_to_sim(1000.0, y_hi), atol=1e-6)

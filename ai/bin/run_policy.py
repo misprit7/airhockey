@@ -214,6 +214,7 @@ class ReportBuilder:
     def __init__(self, history_s: float = HISTORY_S):
         self.history_s = history_s
         self.puck: deque[tuple[float, float, float]] = deque()
+        self.last_puck: tuple[float, float] | None = None
         self.mallet: tuple[float, float] | None = None
         self.controller_mallet: tuple[float, float] | None = None
         self.controller_velocity: tuple[float, float] | None = None
@@ -249,6 +250,7 @@ class ReportBuilder:
 
     def add_puck(self, t: float, x: float, y: float) -> None:
         self.puck.appendleft((float(x), float(y), float(t)))
+        self.last_puck = (float(x), float(y))
         self.t_puck = t
         self.n_puck += 1
         self._expire(t)
@@ -406,6 +408,9 @@ class PuckWatchdog:
 
     GOAL_LOSS_S = 0.060
     REACQUIRE_S = 0.100
+    REACQUIRE_TRACKING_LOSS_S = 0.010
+    FAST_REACQUIRE_X = (200.0, 1800.0)
+    FAST_REACQUIRE_VX_MM_S = 2000.0
     FIX_GAP_S = 0.040
 
     def __init__(self, timeout_s: float = 2.0):
@@ -416,6 +421,9 @@ class PuckWatchdog:
         self._track = deque()
         self._goal_seen = False
         self._heading_to_goal = False
+        self._ever_seen = False
+        self._seen_before_trip = False
+        self._fast_incoming_reacquire = False
         self.reacquired_since = None
         self._last_in_table = -math.inf
 
@@ -424,6 +432,7 @@ class PuckWatchdog:
             return
         if self._track and t <= self._track[-1][0]:
             return
+        self._ever_seen = True
         centre_y = (geom.RAIL_MIN_Y + geom.RAIL_MAX_Y) / 2
         in_mouth = abs(y - centre_y) < geom.GOAL_WIDTH_MM / 2 + 30.0
         at_goal = in_mouth and (x < geom.RAIL_MIN_X + 5.0
@@ -451,10 +460,21 @@ class PuckWatchdog:
         if not in_table:
             self.reacquired_since = None
             self._last_in_table = -math.inf
+            self._fast_incoming_reacquire = False
         else:
             if t - self._last_in_table > self.FIX_GAP_S:
                 self.reacquired_since = t
             self._last_in_table = t
+            self._fast_incoming_reacquire = False
+            if (self.FAST_REACQUIRE_X[0] <= x <= self.FAST_REACQUIRE_X[1]
+                    and self.reacquired_since is not None
+                    and len(self._track) >= 2):
+                for t_ref, x_ref, _y_ref in self._track:
+                    if t_ref >= self.reacquired_since:
+                        dt_reacq = t - t_ref
+                        if dt_reacq >= 0.004 and (x - x_ref) / dt_reacq > self.FAST_REACQUIRE_VX_MM_S:
+                            self._fast_incoming_reacquire = True
+                        break
 
     def update(self, puck_age_s: float) -> str | None:
         """Advance the state. Returns a message ONLY on a transition.
@@ -468,6 +488,8 @@ class PuckWatchdog:
             self.blind = True
             self.n_trips += 1
             self.reason = "goal" if goal else "tracking_loss"
+            self._seen_before_trip = self._ever_seen and not math.isinf(puck_age_s)
+            self._fast_incoming_reacquire = False
             self.reacquired_since = None
             self._last_in_table = -math.inf
             age = ("never seen" if math.isinf(puck_age_s)
@@ -476,12 +498,17 @@ class PuckWatchdog:
             return (f"puck {detail} — HOLDING position, policy paused "
                     f"(resumes after a stable in-table track)")
         if (self.blind and puck_age_s <= self.FIX_GAP_S and
-                self.reacquired_since is not None and
-                self._last_in_table - self.reacquired_since >= self.REACQUIRE_S):
-            self.blind = False
-            self._goal_seen = False
-            self.reason = None
-            return "puck reacquired — resuming"
+                self.reacquired_since is not None):
+            if self.reason == "tracking_loss" and self._seen_before_trip:
+                req_s = 0.0 if self._fast_incoming_reacquire else self.REACQUIRE_TRACKING_LOSS_S
+            else:
+                req_s = self.REACQUIRE_S
+            if self._last_in_table - self.reacquired_since >= req_s - 1e-9:
+                self.blind = False
+                self._goal_seen = False
+                self.reason = None
+                self._fast_incoming_reacquire = False
+                return "puck reacquired — resuming"
         return None
 
 
@@ -494,18 +521,47 @@ def puck_hold_target(report: ReportBuilder, t: float) -> tuple[float, float]:
     raise RuntimeError("cannot brake on puck loss: no fresh paddle position")
 
 
+CENTER_BLIND_IDLE_X = (820.0, 1180.0)
+CENTER_BLIND_IDLE_Y = (320.0, 640.0)
+CENTER_BLIND_GUARD_TARGET = (1840.0, geom.HOME_Y)
+CENTER_BLIND_GUARD_SPEED = 2000.0
+CENTER_BLIND_GUARD_ACCEL = 8000.0
+IDLE_RETURN_SPEED = 500.0
+IDLE_RETURN_ACCEL = 2000.0
+
+
 class PuckIdleReturn:
-    """Brake first; after the puck-loss timeout, return gently using fresh POS."""
+    """Brake first; after the puck-loss timeout, return gently using fresh POS.
+
+    When the puck disappeared inside the center blind box (non-goal tracking
+    loss), guard the goal crease at ready caps instead of creeping forward to
+    HOME where an emerging shot would catch the mallet out of position.
+    """
 
     def __init__(self):
         self.started = None
         self.target = None
         self.returning = False
+        self.center_blind = False
 
-    def update(self, report: ReportBuilder, t: float):
+    def return_caps(self, caps: Caps) -> tuple[float, float]:
+        if self.center_blind:
+            return (min(CENTER_BLIND_GUARD_SPEED, caps.speed_max),
+                    min(CENTER_BLIND_GUARD_ACCEL, caps.accel_max))
+        return (min(IDLE_RETURN_SPEED, caps.speed_max),
+                min(IDLE_RETURN_ACCEL, caps.accel_max))
+
+    def update(self, report: ReportBuilder, t: float, *, reason: str | None = None):
         if self.started is None:
             self.started = t
             self.target = puck_hold_target(report, t)
+            lp = getattr(report, "last_puck", None)
+            self.center_blind = (
+                reason != "goal"
+                and lp is not None
+                and CENTER_BLIND_IDLE_X[0] <= lp[0] <= CENTER_BLIND_IDLE_X[1]
+                and CENTER_BLIND_IDLE_Y[0] <= lp[1] <= CENTER_BLIND_IDLE_Y[1]
+            )
         unseen = t - (report.t_puck if math.isfinite(report.t_puck) else self.started)
         fresh = (report.controller_mallet is not None and
                  0 <= t - report.t_controller <= CONTROLLER_STALE_S)
@@ -518,6 +574,8 @@ class PuckIdleReturn:
         if self.returning:
             if not fresh:
                 raise RuntimeError("cannot return to center: controller position is stale")
+            if self.center_blind:
+                return geom.clamp_to_workspace(*CENTER_BLIND_GUARD_TARGET)
             return geom.HOME_X, geom.HOME_Y
         return self.target
 
@@ -1904,17 +1962,19 @@ def run(args) -> int:
                 hold_io = 0.0
                 try:
                     was_returning = idle_return.returning
-                    hold_target = idle_return.update(report, t)
+                    hold_target = idle_return.update(report, t, reason=watchdog.reason)
                     if idle_return.returning and not was_returning:
+                        dest = ("goal crease (center blind spot)"
+                                if idle_return.center_blind else "slowly to center")
                         print(("" if args.live else "[DRY RUN] ") +
-                              f"puck unseen for {PUCK_HOME_TIMEOUT_S:g}s — returning slowly to center")
+                              f"puck unseen for {PUCK_HOME_TIMEOUT_S:g}s — returning {dest}")
                     if prev is not None or idle_return.returning:
                         prev = hold_target
                         w0 = time.perf_counter()
                         sent_at = time.monotonic()
                         if idle_return.returning:
-                            action = Action(*hold_target, min(500.0, caps.speed_max),
-                                            min(2000.0, caps.accel_max))
+                            ret_speed, ret_accel = idle_return.return_caps(caps)
+                            action = Action(*hold_target, ret_speed, ret_accel)
                             # Lower caps only after the full-authority brake
                             # has settled and fresh controller velocity is slow.
                             committer.maybe_commit(t, action.speed_mm_s, action.accel_mm_s2,
@@ -1934,7 +1994,8 @@ def run(args) -> int:
                 except Exception as e:      # noqa: BLE001
                     print(f"command failed: {e}")
                     break
-                flags = ["puck_return_home" if idle_return.returning else "puck_hold"]
+                flags = [("puck_guard_crease" if idle_return.center_blind else "puck_return_home")
+                         if idle_return.returning else "puck_hold"]
                 if slog is not None and action is not None:
                     slog.tick(_tick_row(t, report, lag, watchdog, policy, action,
                                         action, flags, committer, cost,
