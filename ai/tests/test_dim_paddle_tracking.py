@@ -58,6 +58,38 @@ def test_recovery_does_not_accept_missing_wrong_or_ambiguous_markers(kwargs):
     assert pose is None or note is not None
 
 
+def test_stray_glare_near_paddle_recovers_with_geometry_check():
+    img, args, xy = render(centre_peak=240)
+    K, dist, rvec, tvec, _ = args
+    # Place a bright glare blob closer to the centre marker than the arm markers
+    # so the greedy 3-nearest-neighbour cluster drops an arm and disagrees badly.
+    px, _ = cv2.projectPoints(np.array([[*xy, tm.MALLET_Z_MM]], float), rvec, tvec, K, dist)
+    gx, gy = px.reshape(2) + np.array([10.0, -4.0])
+    ys, xs = np.mgrid[:1080, :1440]
+    img = np.clip(img.astype(float) + 250 * np.exp(-((xs - gx) ** 2 + (ys - gy) ** 2) / 10),
+                  0, 255).astype('uint8')
+    cands = tm.find_candidates(img, tm.field_marker_pixels(*args))
+    assert len(cands) >= 4
+    pose, note = tm._locate_candidates(cands, K, dist, rvec, tvec)
+    assert note is None and pose is not None
+    np.testing.assert_allclose(pose['centre'], xy, atol=0.3)
+    assert abs(pose['disagree']) < 1.0
+
+
+def test_ambiguous_two_valid_paddles_refused_at_normal_threshold():
+    # Two valid paddle triangles plus an extra glare blob that spoils the greedy pick
+    # must still be rejected as ambiguous rather than guessing.
+    img, args, xy = render(centre_peak=240, second=True)
+    K, dist, rvec, tvec, _ = args
+    px, _ = cv2.projectPoints(np.array([[*xy, tm.MALLET_Z_MM]], float), rvec, tvec, K, dist)
+    gx, gy = px.reshape(2) + np.array([10.0, -4.0])
+    ys, xs = np.mgrid[:1080, :1440]
+    img = np.clip(img.astype(float) + 255 * np.exp(-((xs - gx) ** 2 + (ys - gy) ** 2) / 12),
+                  0, 255).astype('uint8')
+    pose, note = tm.locate(img, *args)
+    assert pose is None and note is not None and 'ambiguous' in note
+
+
 def test_diagnostic_keeps_failure_frame_after_new_frame_arrives(tmp_path):
     service=VisionService()
     service._raw=np.full((20,20),123,dtype=np.uint8)

@@ -230,6 +230,36 @@ def _drop_puck(cands, K, dist, rvec, tvec):
     return [c for i, c in enumerate(cands) if i not in drop]
 
 
+def _match_triple(cands, K, dist, rvec, tvec):
+    """Return every triple in `cands` that satisfies the strict paddle geometry.
+
+    Requires the measured arm radius as well as the 90-degree orientation
+    agreement and playing-area bounds so a stray reflection, glare blob, or
+    incomplete puck cannot pass as the paddle.
+    """
+    from playing_area import inside_playing_area
+    if len(cands) < 3:
+        return []
+    pts = np.array([c[1] for c in cands])
+    d = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+    clustered = [c for c, count in zip(cands, (d <= CLUSTER_PX).sum(axis=1))
+                 if count >= 3]
+    if not 3 <= len(clustered) <= 32:
+        return []
+    matches = []
+    for triple in itertools.combinations(clustered, 3):
+        points = np.array([c[1] for c in triple])
+        if np.max(np.linalg.norm(points[:, None] - points[None, :], axis=2)) > CLUSTER_PX:
+            continue
+        candidate = solve_pose(triple, K, dist, rvec, tvec)
+        if (inside_playing_area(candidate['centre'], geom.MALLET_RADIUS_MM)[0] and
+                abs(candidate['disagree']) <= 5 and
+                max(abs(r - geom.ARM_MARKER_R_MM) for r in candidate['r']) <= 4 and
+                abs(candidate['r'][0] - candidate['r'][1]) <= 3):
+            matches.append(candidate)
+    return matches
+
+
 def locate(img, K, dist, rvec, tvec, field, cands=None, *, threshold=tracking.THRESHOLD):
     """Paddle pose in the grid frame, or None if it cannot be resolved.
 
@@ -253,26 +283,14 @@ def locate(img, K, dist, rvec, tvec, field, cands=None, *, threshold=tracking.TH
     # the existing absolute brightness floor, without shrinking MIN_AREA or
     # guessing a missing marker from controller position / previous frames.
     known = field_marker_pixels(K, dist, rvec, tvec, field)
-    from playing_area import filter_candidates, inside_playing_area
+    from playing_area import filter_candidates
     dim = filter_candidates(find_candidates(img, known, threshold=64),
                             K, dist, rvec, tvec)
     if not 3 <= len(dim) <= 32:
         return pose, note
     dim = _drop_puck(dim, K, dist, rvec, tvec)
     dim = filter_candidates(dim, K, dist, rvec, tvec, robot_only=True)
-    matches = []
-    for triple in itertools.combinations(dim, 3):
-        points = np.array([c[1] for c in triple])
-        if np.max(np.linalg.norm(points[:, None] - points[None, :], axis=2)) > CLUSTER_PX:
-            continue
-        candidate = solve_pose(triple, K, dist, rvec, tvec)
-        # Lower-threshold recovery needs the measured marker radius as well
-        # as the right angle. A puck, glare or arbitrary triangle won't do.
-        if (inside_playing_area(candidate['centre'], geom.MALLET_RADIUS_MM)[0] and
-                abs(candidate['disagree']) <= 5 and
-                max(abs(r - geom.ARM_MARKER_R_MM) for r in candidate['r']) <= 4 and
-                abs(candidate['r'][0] - candidate['r'][1]) <= 3):
-            matches.append(candidate)
+    matches = _match_triple(dim, K, dist, rvec, tvec)
     if len(matches) == 1:
         matches[0]['recovered_dim_marker'] = True
         return matches[0], None
@@ -305,6 +323,8 @@ def _locate_candidates(cands, K, dist, rvec, tvec):
     if not cands:
         return None, "only the puck is on the table — no paddle markers"
 
+    robot_cands = cands
+
     # Keep only the tight cluster: paddle markers are close together, stray
     # reflections are not.
     #
@@ -329,31 +349,52 @@ def _locate_candidates(cands, K, dist, rvec, tvec):
         cands = [cands[i] for i in sorted(keep)]
         pts = np.array([c[1] for c in cands])
 
+    pose, note = None, None
     if len(cands) < 3:
         if len(cands) == 1:
             xy = backproject_pixels(pts, K, dist, rvec, tvec, MALLET_Z_MM)[0]
             if not inside_playing_area(xy, geom.MALLET_RADIUS_MM)[0]:
-                return None, "paddle centre would overlap a railing"
-            return ({"centre": xy, "theta": None, "disagree": None,
-                     "arm_r": None},
-                    "only one paddle marker visible — position only, no "
-                    "orientation")
-        return None, f"found {len(cands)} paddle markers, need 3"
+                note = "paddle centre would overlap a railing"
+            else:
+                pose = {"centre": xy, "theta": None, "disagree": None,
+                        "arm_r": None}
+                note = ("only one paddle marker visible — position only, no "
+                        "orientation")
+        else:
+            note = f"found {len(cands)} paddle markers, need 3"
+    else:
+        spread = float(np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)))
+        if spread > CLUSTER_PX:
+            note = (f"paddle markers span {spread:.0f}px, wider than "
+                    f"{CLUSTER_PX:.0f} — a stray reflector is probably "
+                    "being counted")
+        else:
+            cand_pose = solve_pose(cands, K, dist, rvec, tvec)
+            if not inside_playing_area(cand_pose["centre"],
+                                       geom.MALLET_RADIUS_MM)[0]:
+                note = "paddle centre would overlap a railing"
+            else:
+                pose = cand_pose
+                if abs(pose["disagree"]) > 5.0:
+                    note = (f"the two arms disagree on orientation by "
+                            f"{pose['disagree']:.1f} deg — check the marker "
+                            f"heights ({MALLET_Z_MM:.0f}/{ARM_Z_MM:.0f} mm)")
 
-    spread = float(np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)))
-    if spread > CLUSTER_PX:
-        return None, (f"paddle markers span {spread:.0f}px, wider than "
-                      f"{CLUSTER_PX:.0f} — a stray reflector is probably "
-                      "being counted")
+    if pose is not None and note is None:
+        return pose, None
 
-    pose = solve_pose(cands, K, dist, rvec, tvec)
-    if not inside_playing_area(pose["centre"], geom.MALLET_RADIUS_MM)[0]:
-        return None, "paddle centre would overlap a railing"
-    note = None
-    if abs(pose["disagree"]) > 5.0:
-        note = (f"the two arms disagree on orientation by "
-                f"{pose['disagree']:.1f} deg — check the marker heights "
-                f"({MALLET_Z_MM:.0f}/{ARM_Z_MM:.0f} mm)")
+    # A stray glare blob near the paddle (or an incomplete puck cluster
+    # elsewhere on the table) can steal one slot in the greedy 3-blob pick
+    # and make the arms appear to disagree. Fall back to a geometry-verified
+    # triple search over the normal-threshold candidates; still refuse when
+    # zero or more than one valid paddle triangle exists.
+    if len(robot_cands) > 3:
+        matches = _match_triple(robot_cands, K, dist, rvec, tvec)
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, "ambiguous paddle marker geometry"
+
     return pose, note
 
 
